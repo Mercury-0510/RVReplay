@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RV32IM 冒烟测试的 Spike 差分验证。
+"""RV32/RV64IMA 冒烟测试的 Spike 差分验证。
 
 被测模拟器与 Spike 执行同一个 ELF，逐条比较提交结果：PC、机器码、寄存器
 写回、load 地址和内存写入。参考轨迹固定截断在 test_done 处，且截断点只由
@@ -23,21 +23,18 @@ FIELDS = ('pc', 'insn', 'wen', 'rd', 'wdata', 'mem_addr', 'mem_wmask', 'mem_wdat
 # 它们不是测试程序的一部分，必须原样出现而不是被当成"任意几条低地址事件"丢掉。
 RESET_PCS = [0x1000, 0x1004, 0x1008, 0x100c, 0x1010]
 
-# ELF32 布局（小端）。只解析静态符号表，够用且不必为了读几个地址去依赖 binutils。
+# Little-endian ELF symbol layouts.
 ELF_MAGIC = b'\x7fELF'
 SHT_SYMTAB = 2
 STT_SECTION = 3
 SHN_UNDEF = 0
-EHDR_SHOFF = 32
-SHDR_SIZE = 40
-SYM_SIZE = 16
 
 # 缺 test_done 说明镜像没重建过；缺 tohost/fromhost 则 Spike 的 HTIF 无法握手。
 REQUIRED_SYMBOLS = ('test_done', 'tohost', 'fromhost')
 
 
 def parse_commit(pc, insn, body):
-    """Strictly parse RV32IM integer commit records; no guessed store values."""
+    """Strictly parse RV64IMA integer commit records; no guessed store values."""
     if not 0 <= insn <= 0xffffffff or insn & 3 != 3:
         raise ValueError('expected a 32-bit instruction')
     event = dict(type='commit', pc=pc, insn=insn, wen=0, rd=0, wdata=0,
@@ -51,8 +48,8 @@ def parse_commit(pc, insn, body):
                 raise ValueError('multiple register writes are unsupported')
             reg_seen = True
             rd, value = int(match[1]), int(match[2], 16)
-            if not 0 <= rd < 32 or value > 0xffffffff:
-                raise ValueError('invalid RV32 register write')
+            if not 0 <= rd < 32 or value > 0xffffffffffffffff:
+                raise ValueError('invalid RV64 register write')
             if rd:
                 event.update(wen=1, rd=rd, wdata=value)
         else:
@@ -61,13 +58,13 @@ def parse_commit(pc, insn, body):
                 raise ValueError(f'unsupported Spike commit fields: {body!r}')
             mem_seen = True
             address = int(match[1], 16)
-            if address > 0xffffffff:
-                raise ValueError('invalid RV32 address')
+            if address > 0xffffffffffffffff:
+                raise ValueError('invalid RV64 address')
             event['mem_addr'] = address
             if match[2] is not None:
                 f3 = (insn >> 12) & 7
-                if insn & 0x7f != 0x23 or f3 > 2:
-                    raise ValueError('memory write is not SB/SH/SW')
+                if insn & 0x7f != 0x23 or f3 > 3:
+                    raise ValueError('memory write is not SB/SH/SW/SD')
                 width = 1 << f3
                 value = int(match[2], 16)
                 if value >= 1 << (width * 8):
@@ -81,7 +78,7 @@ def parse_commit(pc, insn, body):
         raise ValueError('store is missing its address/data')
     if opcode == 3 and not mem_seen:
         raise ValueError('load is missing its address')
-    writes = opcode in (0x37, 0x17, 0x6f, 0x67, 3, 0x13, 0x33)
+    writes = opcode in (0x37, 0x17, 0x6f, 0x67, 3, 0x13, 0x33, 0x1b, 0x3b)
     rd = (insn >> 7) & 31
     if event['wen'] != int(writes and rd != 0) or (event['wen'] and event['rd'] != rd):
         raise ValueError('missing/unexpected destination register')
@@ -89,39 +86,46 @@ def parse_commit(pc, insn, body):
 
 
 def read_symbols(path):
-    """解析 ELF32 静态符号表，返回 {符号名: 地址}。
+    """解析 ELF32/ELF64 静态符号表，返回 {符号名: 地址}。
 
-    只认 32 位小端 ELF 的 .symtab。未定义符号（st_shndx == SHN_UNDEF）没有
+    只认小端 ELF 的 .symtab。未定义符号（st_shndx == SHN_UNDEF）没有
     地址可言，空名条目也不是符号，两者都跳过。
     """
     data = Path(path).read_bytes()
     if len(data) < 52 or data[:4] != ELF_MAGIC:
         raise ValueError(f'{path}: not an ELF file')
-    if data[4] != 1 or data[5] != 1:
-        raise ValueError(f'{path}: expected a 32-bit little-endian ELF')
-    shoff, = struct.unpack_from('<I', data, EHDR_SHOFF)
-    shentsize, shnum = struct.unpack_from('<HH', data, 46)
-    if not shoff or not shnum or shentsize < SHDR_SIZE:
+    if data[4] not in (1,2) or data[5] != 1:
+        raise ValueError(f'{path}: expected a 32/64-bit little-endian ELF')
+    wide = data[4] == 2
+    header_size, section_size, symbol_size = (64,64,24) if wide else (52,40,16)
+    if len(data) < header_size:
+        raise ValueError(f'{path}: truncated ELF header')
+    shoff, = struct.unpack_from('<Q' if wide else '<I', data, 40 if wide else 32)
+    shentsize, shnum = struct.unpack_from('<HH', data, 58 if wide else 46)
+    if not shoff or not shnum or shentsize < section_size:
         raise ValueError(f'{path}: no section header table')
     if shoff + shnum * shentsize > len(data):
         raise ValueError(f'{path}: truncated section header table')
     symbols = {}
     for index in range(shnum):
-        header = struct.unpack_from('<10I', data, shoff + index * shentsize)
+        header = struct.unpack_from('<IIQQQQIIQQ' if wide else '<10I', data, shoff + index * shentsize)
         if header[1] != SHT_SYMTAB:
             continue
         offset, size, link, entsize = header[4], header[5], header[6], header[9]
-        if entsize != SYM_SIZE:
-            raise ValueError(f'{path}: symbol entry size {entsize}, expected {SYM_SIZE}')
+        if entsize != symbol_size:
+            raise ValueError(f'{path}: symbol entry size {entsize}, expected {symbol_size}')
         if link >= shnum:
             raise ValueError(f'{path}: symbol table has no string table')
         if offset + size > len(data):
             raise ValueError(f'{path}: truncated symbol table')
-        strtab, strsize = struct.unpack_from('<II', data, shoff + link * shentsize + 16)
+        strtab, strsize = struct.unpack_from('<QQ' if wide else '<II', data, shoff + link * shentsize + (24 if wide else 16))
         if strtab + strsize > len(data):
             raise ValueError(f'{path}: truncated string table')
-        for entry in range(offset, offset + size, SYM_SIZE):
-            name, value, _, info, _, shndx = struct.unpack_from('<IIIBBH', data, entry)
+        for entry in range(offset, offset + size, symbol_size):
+            if wide:
+                name, info, _, shndx, value, _ = struct.unpack_from('<IBBHQQ', data, entry)
+            else:
+                name, value, _, info, _, shndx = struct.unpack_from('<IIIBBH', data, entry)
             # STT_SECTION 的 st_name 按约定索引 .shstrtab 而不是本表链接的字符串
             # 表，拿这个表去解会得到别的符号的名字，直接跳过。
             if not name or shndx == SHN_UNDEF or info & 0xf == STT_SECTION:
@@ -164,7 +168,7 @@ def read_spike(path, stop):
 
 def canonical(e):
     if e.get('type') != 'commit' or e.get('trap', False):
-        raise ValueError('this RV32IM smoke test requires normal retirement, not traps')
+        raise ValueError('this RV64IMA smoke test requires normal retirement, not traps')
     result = {}
     for key in FIELDS:
         if key not in e:
@@ -208,25 +212,25 @@ def main():
                         help='被测模拟器，默认 build/sim')
     parser.add_argument('--spike', default=shutil.which('spike'),
                         help='Spike 路径，默认从 PATH 查找')
-    parser.add_argument('--elf', type=Path, default=ROOT / 'programs/diff_smoke.elf',
+    parser.add_argument('--elf', type=Path, default=ROOT / 'programs/testcode/prebuilt/rv64/diff_smoke.elf',
                         help='测试镜像，默认仓库里提交的那份')
     parser.add_argument('--out', type=Path, default=ROOT / 'out/spike-compare',
                         help='产物目录')
     args = parser.parse_args()
     if not args.spike:
-        parser.error('spike not found in PATH; see docs/spike-diff.md')
+        parser.error('spike not found in PATH; see tools/README.md')
     sim, spike, elf, out = (args.sim.resolve(), Path(args.spike).resolve(),
                             args.elf.resolve(), args.out.resolve())
     for executable in (sim, spike):
         if not executable.is_file():
-            parser.error(f'executable missing: {executable}; see docs/spike-diff.md')
+            parser.error(f'executable missing: {executable}; see tools/README.md')
     if not elf.is_file():
-        raise ValueError(f'image missing: {elf}; run `make -C programs`')
+        raise ValueError(f'image missing: {elf}; run `make -C programs/testcode`')
     # 符号一次性取全：Spike 靠 tohost 握手退出，靠 test_done 定位截断点。
     symbols = read_symbols(elf)
     missing = [name for name in REQUIRED_SYMBOLS if name not in symbols]
     if missing:
-        raise ValueError(f'{elf} lacks {", ".join(missing)}; run `make -C programs`')
+        raise ValueError(f'{elf} lacks {", ".join(missing)}; run `make -C programs/testcode`')
     stop = symbols['test_done']
     out.mkdir(parents=True, exist_ok=True)
     dut_file, raw = out / 'dut.jsonl', out / 'spike-commit.log'
@@ -244,7 +248,8 @@ def main():
 
     # 不限制指令数：程序写完 tohost 后 Spike 自己退出，退出码 0 即成功信号。
     # 复位 ROM 用了 csrr a0, mhartid，所以 ISA 串必须带 Zicsr。
-    argv = [spike, '--isa=RV32IM_Zicsr', '-m0x80000000:0x100000',
+    xlen = 64 if elf.read_bytes()[4] == 2 else 32
+    argv = [spike, f'--isa=RV{xlen}IMA_Zicsr', '-m0x80000000:0x100000',
             '--log-commits', f'--log={raw}', elf]
     with console.open('w') as log:
         proc = subprocess.run([str(x) for x in argv], stdin=subprocess.DEVNULL,

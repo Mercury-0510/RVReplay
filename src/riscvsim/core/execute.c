@@ -1,48 +1,36 @@
 #include "core_internal.h"
 #include "../utils/trace.h"
 
-/* 转换符号位后做无符号比较，避免宿主机有符号溢出。 */
-static int signed_less(uint32_t a, uint32_t b)
+static int signed_less(uint64_t a, uint64_t b)
 {
-    return (a ^ 0x80000000u) < (b ^ 0x80000000u);
+    return (a ^ RV_SIGN) < (b ^ RV_SIGN);
 }
 
-static uint32_t sra(uint32_t a, unsigned shift)
+static uint64_t sra(uint64_t a, unsigned shift)
 {
-    shift &= 31; /* RV32 移位量只取低 5 位，范围 0～31。 */
-    if (!shift)
-        return a;
-    return (a >> shift) | ((a & 0x80000000u) ? (~UINT32_C(0) << (32 - shift)) : 0);
+    shift &= RISCV_XLEN - 1;
+    return shift ? (a >> shift) | ((a & RV_SIGN) ? (RV_MASK << (RISCV_XLEN - shift)) : 0) : a;
 }
 
-/* 将 RV32 补码值扩展到 int64_t，避免超范围转成 int32_t。 */
-static int64_t signed_value(uint32_t value)
+static uint64_t execute_m(unsigned f3, uint64_t a, uint64_t b)
 {
-    return (int64_t)value - ((value & 0x80000000u) ? INT64_C(0x100000000) : 0);
-}
-
-/* 功能计算与时序分离。64 位中间值保证乘积和 INT_MIN/-1 不溢出。 */
-static uint32_t execute_m(unsigned f3, uint32_t a, uint32_t b)
-{
-    int64_t sa = signed_value(a), sb = signed_value(b);
+    /* MULH corrects the unsigned high product; division uses unsigned magnitudes. */
+    uint64_t high = (uint64_t)(((__uint128_t)a * b) >> RISCV_XLEN);
+    uint64_t ma = (a & RV_SIGN) ? rv_word(-a) : a, mb = (b & RV_SIGN) ? rv_word(-b) : b;
     switch (f3)
     {
-    case 0: /* MUL：乘积低 32 位，与操作数符号无关。 */
-        return (uint32_t)((uint64_t)a * b);
-    case 1: /* MULH */
-        return (uint32_t)((uint64_t)(sa * sb) >> 32);
-    case 2: /* MULHSU：rs1 有符号，rs2 无符号。 */
-        return (uint32_t)((uint64_t)(sa * (int64_t)b) >> 32);
-    case 3: /* MULHU */
-        return (uint32_t)(((uint64_t)a * b) >> 32);
-    case 4: /* DIV：向零截断；除零返回全 1。 */
-        return b ? (uint32_t)(sa / sb) : UINT32_MAX;
-    case 5: /* DIVU */
-        return b ? a / b : UINT32_MAX;
-    case 6: /* REM：除零返回被除数。 */
-        return b ? (uint32_t)(sa % sb) : a;
-    case 7: /* REMU */
-        return b ? a % b : a;
+    case 0: return a * b;
+    case 1: return high - ((a & RV_SIGN) ? b : 0) - ((b & RV_SIGN) ? a : 0);
+    case 2: return high - ((a & RV_SIGN) ? b : 0);
+    case 3: return high;
+    case 4:
+        if (!b) return UINT64_MAX;
+        return ((a ^ b) & RV_SIGN) ? -(ma / mb) : ma / mb;
+    case 5: return b ? a / b : UINT64_MAX;
+    case 6:
+        if (!b) return a;
+        return (a & RV_SIGN) ? -(ma % mb) : ma % mb;
+    case 7: return b ? a % b : a;
     }
     return 0;
 }
@@ -56,9 +44,9 @@ void in_core_execute(INCore *core)
     InsnLatch *l = &core->next_memory.latch;
     if (l->exception)
         return;
-    /* opcode 为 insn[6:0]；funct3 为 insn[14:12]，用于细分指令类型。 */
+
     unsigned op = l->insn & OPCODE_MASK, f3 = (l->insn >> 12) & 7;
-    uint32_t a = l->rs1_value, b = l->rs2_value, target = 0;
+    uint64_t a = l->rs1_value, b = l->rs2_value, target = 0;
     int jump = 0;
     switch (op)
     {
@@ -73,13 +61,13 @@ void in_core_execute(INCore *core)
         l->result = a + l->imm;
         break;
     case OPCODE_AMO:
-        l->mem_addr = a; /* A 指令没有地址偏移立即数。 */
+        l->mem_addr = a;
         break;
     case OPCODE_JAL:
     case OPCODE_JALR:
         l->result = l->pc + 4;
-        /* JAL 使用 PC 相对地址；JALR 使用寄存器加偏移，并清除地址最低位。 */
-        target = op == OPCODE_JAL ? l->pc + l->imm : (a + l->imm) & ~1u;
+
+        target = op == OPCODE_JAL ? l->pc + l->imm : (a + l->imm) & ~UINT64_C(1);
         jump = 1;
         break;
     case OPCODE_BRANCH:
@@ -106,16 +94,24 @@ void in_core_execute(INCore *core)
         }
         target = l->pc + l->imm;
         break;
+    case OPCODE_OP_IMM_32:
+    case OPCODE_OP_32:
     case OPCODE_OP_IMM:
-    case OPCODE_OP:
-        if (op == OPCODE_OP && (l->insn >> 25) == 1)
+    case OPCODE_OP: {
+        int word = op == OPCODE_OP_32 || op == OPCODE_OP_IMM_32;
+        int immediate = op == OPCODE_OP_IMM || op == OPCODE_OP_IMM_32;
+        unsigned shift_mask = word ? 31 : RISCV_XLEN - 1;
+        if (word) {
+            a = rv_sext(a, 32);
+            b = rv_sext(b, 32);
+        }
+        if (!immediate && (l->insn >> 25) == 1)
         {
-            /* MARSS 风格的功能单元延迟模型：计算一次，结果就绪后才放行。
-             * 当前选择非流水化、单个 EX 槽；MEM 反压时整个 EX 时钟使能关闭。
-             */
             if (!l->m_result_ready)
             {
-                l->result = execute_m(f3, a, b);
+                l->result = execute_m(f3, word && (f3 == 5 || f3 == 7) ? (uint32_t)a : a,
+                                              word && (f3 == 5 || f3 == 7) ? (uint32_t)b : b);
+                l->result = rv_word(word ? rv_sext(l->result, 32) : l->result);
                 l->ex_cycles_left = f3 < 4 ? M_EX_MUL_CYCLES : M_EX_DIV_CYCLES;
                 l->m_result_ready = 1;
             }
@@ -131,20 +127,19 @@ void in_core_execute(INCore *core)
             l->ex_cycles_left = 0;
             break;
         }
-        if (op == OPCODE_OP_IMM)
+        if (immediate)
             b = l->imm;
-        /* 合法编码已由 ID 检查；bit 30 区分 ADD/SUB、逻辑/算术右移。
-         * 移位时 b & 31 提取低 5 位移位量。 */
+
         switch (f3)
         {
         case 0:
-            l->result = op == OPCODE_OP && (l->insn >> 30 & 1) ? a - b : a + b;
+            l->result = !immediate && (l->insn >> 30 & 1) ? a - b : a + b;
             break;
         case 1:
-            l->result = a << (b & 31);
+            l->result = a << (b & shift_mask);
             break;
         case 2:
-            l->result = (uint32_t)signed_less(a, b);
+            l->result = (uint64_t)signed_less(a, b);
             break;
         case 3:
             l->result = a < b;
@@ -153,7 +148,7 @@ void in_core_execute(INCore *core)
             l->result = a ^ b;
             break;
         case 5:
-            l->result = (l->insn >> 30 & 1) ? sra(a, b) : a >> (b & 31);
+            l->result = (l->insn >> 30 & 1) ? sra(a, b & shift_mask) : (word ? (uint32_t)a : a) >> (b & shift_mask);
             break;
         case 6:
             l->result = a | b;
@@ -162,11 +157,16 @@ void in_core_execute(INCore *core)
             l->result = a & b;
             break;
         }
+        if (word) l->result = rv_sext(l->result, 32);
         break;
     }
+    }
+    l->result = rv_word(l->result);
+    l->mem_addr = rv_word(l->mem_addr);
+    target = rv_word(target);
     if (jump)
     {
-        if (target & 3) /* 地址未对齐 */
+        if (target & 3)
         {
             l->exception = 1;
             l->tval = target;

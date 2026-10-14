@@ -11,7 +11,7 @@
 void trace_stage(const INCore *core, const char *name, CPUStage stage)
 {
     if (!core->trace || !stage.has_data) return;
-    printf("cycle=%" PRIu64 " %-3s pc=0x%08" PRIx32 " insn=0x%08" PRIx32 "\n",
+    printf("cycle=%" PRIu64 " %-3s pc=0x%016" PRIx64 " insn=0x%08" PRIx32 "\n",
            core->simcpu->clock + 1, name, stage.latch.pc, stage.latch.insn);
 }
 
@@ -23,15 +23,15 @@ void trace_commit(const INCore *core, int trap)
     unsigned width = op == OPCODE_STORE ? 1u << ((l->insn >> 12) & 3) : 0;
     unsigned mask = !trap && width ? (1u << width) - 1u : 0;
     int wen = !trap && l->writes_rd && l->rd;
-    uint32_t data = mask ? l->rs2_value : 0;
-    if (mask && width < 4) data &= (UINT32_C(1) << (width * 8)) - 1;
+    uint64_t data = mask ? l->rs2_value : 0;
+    if (mask && width < 8) data &= (UINT64_C(1) << (width * 8)) - 1;
     fprintf(core->commit_trace,
         "{\"type\":\"%s\",\"cycle\":%" PRIu64 ",\"seq\":%" PRIu64
-        ",\"pc\":\"0x%08" PRIx32 "\",\"insn\":\"0x%08" PRIx32
-        "\",\"wen\":%d,\"rd\":%u,\"wdata\":\"0x%08" PRIx32
-        "\",\"mem_addr\":\"0x%08" PRIx32 "\",\"mem_wmask\":%u,"
-        "\"mem_wdata\":\"0x%08" PRIx32 "\",\"trap\":%s,\"cause\":%u,"
-        "\"tval\":\"0x%08" PRIx32 "\"}\n",
+        ",\"pc\":\"0x%016" PRIx64 "\",\"insn\":\"0x%08" PRIx32
+        "\",\"wen\":%d,\"rd\":%u,\"wdata\":\"0x%016" PRIx64
+        "\",\"mem_addr\":\"0x%016" PRIx64 "\",\"mem_wmask\":%u,"
+        "\"mem_wdata\":\"0x%016" PRIx64 "\",\"trap\":%s,\"cause\":%" PRIu64 ","
+        "\"tval\":\"0x%016" PRIx64 "\"}\n",
         trap ? "trap" : "commit", core->simcpu->clock + 1,
         core->stats.retired, l->pc, l->insn, wen, wen ? l->rd : 0,
         wen ? l->result : 0, (op == OPCODE_LOAD || op == OPCODE_STORE) ? l->mem_addr : 0,

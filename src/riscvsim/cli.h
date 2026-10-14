@@ -1,0 +1,32 @@
+#ifndef RISCVSIM_CLI_H
+#define RISCVSIM_CLI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define CLI_MAX_RAM_SIZE (256u * 1024u * 1024u)
+
+typedef struct CliConfig
+{
+    const char *image;
+    const char *trace;
+    const char *stop;
+    uint64_t load_base;
+    size_t ram_size;
+    uint64_t cycles;
+    int load_base_given;
+    int stage_trace;
+} CliConfig;
+
+typedef enum ParseResult
+{
+    PARSE_OK,
+    PARSE_HELP,
+    PARSE_ERROR
+} ParseResult;
+
+ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg);
+
+int cli_parse_number(const char *s, uint64_t *out);
+
+#endif

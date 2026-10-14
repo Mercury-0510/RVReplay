@@ -1,19 +1,19 @@
 #ifndef RISCVSIM_CPU_STATE_H
 #define RISCVSIM_CPU_STATE_H
 
-#include <stdint.h>
+#include "xlen.h"
 
-/* CPU状态 */
 typedef struct RISCVSIMCPUState
 {
     uint64_t clock;
-    uint32_t regs[32];
-    uint32_t reservation_addr; /* 当前实现的保留范围为一个对齐的 4 字节字。 */
+    uint64_t regs[32];
+    uint64_t reservation_addr;
+    unsigned reservation_width;
     int reservation_valid;
     int trapped;
-    uint32_t trap_cause, trap_pc, trap_value;
-    /* M1：CSR 文件、当前特权级与退休计数。 */
-    uint32_t csr[4096];
+    uint64_t trap_cause, trap_pc, trap_value;
+
+    uint64_t csr[4096]; /* CSR 地址为 12 位，寄存器值为 XLEN 位。 */
     uint32_t priv;
     uint64_t instret;
 } RISCVSIMCPUState;

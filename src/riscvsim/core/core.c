@@ -13,10 +13,11 @@ void in_core_init(INCore *core, RISCVSIMCPUState *cpu, const CoreSetup *setup)
     core->program = setup->program;
     core->program_size = setup->count;
     core->program_base = setup->base;
-    core->fetch_pc = setup->entry;
+    core->fetch_pc = rv_word(setup->entry);
     core->data = setup->data;
     core->data_size = setup->data_size;
     core->bus = setup->bus;
+    core->timer_pending = setup->timer_pending;
     core->commit_trace = setup->commit_trace;
     core->trace = setup->stage_trace;
     core->config = setup->config;
@@ -54,7 +55,23 @@ int in_core_run_5_stage(INCore *core)
     core->stalled = core->redirected = 0;
     core->memory_stalled = 0;
     core->execute_stalled = 0;
-    if (!in_core_commit(core))
+    int redirected = in_core_commit(core);
+    /* 在 WB 的 CSR/MMIO 修改后重新采样，避免使用旧的比较值或使能位。 */
+    RISCVSIMCPUState *cpu = core->simcpu;
+    if (core->timer_pending)
+        cpu->csr[CSR_MIP] = (cpu->csr[CSR_MIP] & ~MIP_MTIP) |
+            (core->timer_pending(core->bus.opaque) ? MIP_MTIP : 0);
+    core->irq_draining = (cpu->csr[CSR_MIP] & cpu->csr[CSR_MIE] & MIP_MTIP) &&
+        (cpu->priv < PRIV_M || (cpu->csr[CSR_MSTATUS] & MSTATUS_MIE));
+    /* drain 保证 MEM 中的原子操作先完成；空流水线的 fetch_pc 即恢复 PC。
+     * 本拍同步异常或 MRET 重定向优先，下一拍再判断中断。 */
+    if (!redirected && core->irq_draining && !core->memory.has_data &&
+        !core->execute.has_data && !core->decode.has_data)
+    {
+        redirected = in_core_enter_trap(core, (RV_SIGN | 7), core->fetch_pc, 0);
+        core->irq_draining = 0;
+    }
+    if (!redirected)
     {
         in_core_memory(core);
         if (core->memory_stalled)

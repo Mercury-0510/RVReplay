@@ -2,42 +2,49 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 当前地址空间只有 RAM 和测试设备，区域不重叠。 */
 typedef enum MemoryRegion
 {
     REGION_NONE,
     REGION_RAM,
-    REGION_DEVICE
+    REGION_UART,
+    REGION_TIMER
 } MemoryRegion;
 
-static int contains(uint32_t base, size_t size, uint32_t addr, unsigned width)
+static int contains(uint64_t base, size_t size, uint64_t addr, unsigned width)
 {
-    return addr >= base && (uint64_t)addr - base + width <= size;
+    return addr >= base && addr - base <= size && width <= size - (addr - base);
 }
 
-static MemoryRegion find_region(const SimMemory *m, uint32_t addr, unsigned width)
+static MemoryRegion find_region(const SimMemory *m, uint64_t addr, unsigned width)
 {
     if (contains(m->base, m->size, addr, width))
         return REGION_RAM;
-    if (contains(SIM_TEST_DEVICE, SIM_DEVICE_SIZE, addr, width))
-        return REGION_DEVICE;
+    if (contains(SIM_UART_BASE, SIM_UART_SIZE, addr, width))
+        return REGION_UART;
+    if (contains(SIM_MTIME, 8, addr, width) || contains(SIM_MTIMECMP, 8, addr, width))
+        return REGION_TIMER;
     return REGION_NONE;
 }
 
-int sim_memory_init(SimMemory *m, uint32_t base, size_t size)
+int sim_memory_init(SimMemory *m, uint64_t base, size_t size)
 {
     memset(m, 0, sizeof(*m));
     if (!size || (size & 4095) || (base & 4095) ||
-        size > UINT64_C(0x100000000) - base)
+        size > UINT64_MAX - base)
         return -1;
-    if (base < (uint64_t)SIM_TEST_DEVICE + SIM_DEVICE_SIZE &&
-        (uint64_t)base + size > SIM_TEST_DEVICE)
+    if (base < (uint64_t)SIM_UART_BASE + SIM_UART_SIZE &&
+        (uint64_t)base + size > SIM_UART_BASE)
+        return -1;
+    if ((base < (uint64_t)SIM_MTIME + 8 && (uint64_t)base + size > SIM_MTIME) ||
+        (base < (uint64_t)SIM_MTIMECMP + 8 && (uint64_t)base + size > SIM_MTIMECMP))
         return -1;
     m->ram = calloc(1, size);
     if (!m->ram)
         return -1;
     m->base = base;
     m->size = size;
+    sim_timer_init(&m->timer, SIM_TIMER_CYCLES_PER_TICK);
+    sim_uart_init(&m->uart);
     return 0;
 }
 
@@ -47,56 +54,58 @@ void sim_memory_end(SimMemory *m)
     memset(m, 0, sizeof(*m));
 }
 
-/* 检查地址和访问权限，不读取设备，也不更新访问计数。 */
-static int probe(void *opaque, uint32_t addr, unsigned width, int access)
+static int probe(void *opaque, uint64_t addr, unsigned width, int access)
 {
     const SimMemory *m = opaque;
-    if (!m->ram || access < 0 || access > 2 ||
-        (width != 1 && width != 2 && width != 4) || (addr & (width - 1)) ||
-        (uint64_t)addr + width > UINT64_C(0x100000000))
+    if (!m->ram || access < 0 || access > 3 ||
+        (width != 1 && width != 2 && width != 4 && width != 8) || (addr & (width - 1)) ||
+        width - 1 > UINT64_MAX - addr)
         return -1;
     switch (find_region(m, addr, width))
     {
     case REGION_RAM:
         return 0;
-    case REGION_DEVICE:
-        return width == 4 && access != 2 ? 0 : -1;
+    case REGION_UART:
+        return access == 3 ? -1 : sim_uart_probe(addr, width, access);
+    case REGION_TIMER:
+        return access == 3 ? -1 : sim_timer_probe(addr, width, access);
     default:
         return -1;
     }
 }
 
-static int read_bus(void *opaque, uint32_t addr, unsigned width, uint32_t *value)
+static int read_bus(void *opaque, uint64_t addr, unsigned width, uint64_t *value)
 {
     SimMemory *m = opaque;
     if (probe(m, addr, width, 0))
         return -1;
     m->reads++;
-    if (find_region(m, addr, width) == REGION_DEVICE)
+    if (find_region(m, addr, width) == REGION_TIMER)
+        return sim_timer_read(&m->timer, addr, width, value);
+    if (find_region(m, addr, width) == REGION_UART)
     {
-        /* 设备页内所有对齐的字地址访问同一个测试锁存器。 */
         m->device_reads++;
-        *value = m->device_value;
-        return 0;
+        return sim_uart_read(&m->uart, addr, value);
     }
     const uint8_t *ptr = m->ram + (addr - m->base);
     *value = 0;
     for (unsigned i = 0; i < width; ++i)
-        *value |= (uint32_t)ptr[i] << (i * 8);
+        *value |= (uint64_t)ptr[i] << (i * 8);
     return 0;
 }
 
-static int write_bus(void *opaque, uint32_t addr, unsigned width, uint32_t value)
+static int write_bus(void *opaque, uint64_t addr, unsigned width, uint64_t value)
 {
     SimMemory *m = opaque;
     if (probe(m, addr, width, 1))
         return -1;
     m->writes++;
-    if (find_region(m, addr, width) == REGION_DEVICE)
+    if (find_region(m, addr, width) == REGION_TIMER)
+        return sim_timer_write(&m->timer, addr, width, value);
+    if (find_region(m, addr, width) == REGION_UART)
     {
         m->device_writes++;
-        m->device_value = value;
-        return 0;
+        return sim_uart_write(&m->uart, value);
     }
     uint8_t *ptr = m->ram + (addr - m->base);
     for (unsigned i = 0; i < width; ++i)

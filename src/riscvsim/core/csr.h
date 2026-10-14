@@ -4,12 +4,10 @@
 #include <stdint.h>
 #include "cpu_state.h"
 
-/* 特权级编码，与 mstatus.MPP 字段一致。 */
 #define PRIV_U 0u
 #define PRIV_S 1u
 #define PRIV_M 3u
 
-/* CSR 地址（低 12 位）。M1 实现 M 模式集与计数器，S 模式寄存器先占位。 */
 #define CSR_SSTATUS    0x100u
 #define CSR_SIE        0x104u
 #define CSR_STVEC      0x105u
@@ -43,27 +41,22 @@
 #define CSR_TIMEH      0xc81u
 #define CSR_INSTRETH   0xc82u
 
-/* mcounteren / scounteren 位。 */
 #define COUNTER_CYCLE   1u
 #define COUNTER_TIME    2u
 #define COUNTER_INSTRET 4u
 
-/* mstatus 字段。当前只实现 M 模式陷阱需要的三位，写掩码之外的位置恒为 0；
- * S 模式字段（SIE/SPIE/SPP）留到实现 sret 时再加进来。 */
-#define MSTATUS_MIE (UINT32_C(1) << 3)
-#define MSTATUS_MPIE (UINT32_C(1) << 7)
+#define MSTATUS_MIE (UINT64_C(1) << 3)
+#define MSTATUS_MPIE (UINT64_C(1) << 7)
 #define MSTATUS_MPP_SHIFT 11u
-#define MSTATUS_MPP (UINT32_C(3) << MSTATUS_MPP_SHIFT)
+#define MSTATUS_MPP (UINT64_C(3) << MSTATUS_MPP_SHIFT)
 #define MSTATUS_MASK (MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP)
 
-/* mtvec 的低两位是 MODE。只实现 Direct（0），写入时把 MODE 归零（WARL）：
- * 向量化模式要求陷阱入口按 cause 偏移，等真正需要时再实现。 */
-#define MTVEC_MODE_MASK UINT32_C(3)
+#define MIP_MTIP (UINT64_C(1) << 7)
 
-/* mepc 的低两位恒为 0：IALIGN=32，指令地址一定 4 对齐。 */
-#define MEPC_MASK (~UINT32_C(3))
+#define MTVEC_MODE_MASK UINT64_C(3)
 
-/* CSR 指令的 funct3 编码。 */
+#define MEPC_MASK (RV_MASK & ~UINT64_C(3))
+
 #define CSR_F3_RW  1u
 #define CSR_F3_RS  2u
 #define CSR_F3_RC  3u
@@ -71,27 +64,16 @@
 #define CSR_F3_RSI 6u
 #define CSR_F3_RCI 7u
 
-/* misa：MXL=1（32 位）| 扩展 A（bit 0）| 扩展 I（bit 8）| 扩展 M（bit 12）。
- * 三个扩展都已实现（A 见 core/atomic.c），必须全部置位；漏掉 A 会让依赖 misa
- * 判断扩展的软件误以为不支持原子指令。 */
-#define MISA_VALUE ((UINT32_C(1) << 30) | (UINT32_C(1) << 0) | \
-                    (UINT32_C(1) << 8) | (UINT32_C(1) << 12))
+#define MISA_VALUE (((uint64_t)(RISCV_XLEN == 64 ? 2 : 1) << (RISCV_XLEN - 2)) | (UINT64_C(1) << 0) | \
+                    (UINT64_C(1) << 8) | (UINT64_C(1) << 12))
 
-/* 按地址位编码检查访问：addr[11:10] 读写权限（>=2 为只读），addr[9:8] 最低特权级。
- * 返回 0 表示允许，-1 表示非法。write 非 0 表示本次为写访问。 */
 int csr_permitted(uint32_t addr, uint32_t priv, int write);
 
-/* 读取 CSR；成功返回 0 并写 *value，非法访问返回 -1。 */
-int csr_read(const struct RISCVSIMCPUState *cpu, uint32_t addr, uint32_t *value);
+int csr_read(const struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t *value);
 
-/* 内部写入（不含权限检查）；只读或计算类 CSR 的写入被忽略。 */
-void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint32_t value);
+void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value);
 
-/* 执行一条 CSR 指令（读-改-写）。成功返回 0，*old 为读到的旧值；非法返回 -1。
- * 寄存器形式（1/2/3）：rs1_field 为 rs1 编号，src 为 rs1 的值。
- * 立即数形式（5/6/7）：rs1_field 与 src 都传入 5 位零扩展立即数 zimm。
- * 「是否写入」由 CSRRW/CSRRWI 恒写、其余在 rs1_field==0 时只读决定。 */
 int csr_access(struct RISCVSIMCPUState *cpu, uint32_t addr, unsigned funct3,
-               unsigned rs1_field, uint32_t src, uint32_t *old);
+               unsigned rs1_field, uint64_t src, uint64_t *old);
 
 #endif

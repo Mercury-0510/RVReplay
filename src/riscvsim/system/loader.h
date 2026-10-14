@@ -4,16 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* ELF32 小端可执行镜像的解析结果。地址均为客户机物理地址。
+/* 所选 XLEN 对应的小端 ELF可执行镜像的解析结果。地址均为客户机物理地址。
  * 取指窗口不覆盖全部段：只有 PF_X 段才可能被取指。 */
 typedef struct ElfImage
 {
-    uint32_t entry;      /* e_entry：复位后的 PC。 */
-    uint32_t ram_base;   /* 所有 PT_LOAD 的最低 vaddr，向下按页对齐。 */
-    uint32_t ram_limit;  /* 所有 PT_LOAD 的最高 vaddr + memsz。 */
-    uint32_t exec_base;  /* PF_X 段的最低 vaddr，取指窗口下界。 */
-    uint32_t exec_limit; /* PF_X 段的最高 vaddr + memsz，取指窗口上界。 */
-    uint32_t phoff;      /* 段头表偏移，供 elf_load_segments 复用。 */
+    uint64_t entry;      /* e_entry：复位后的 PC。 */
+    uint64_t ram_base;   /* 所有 PT_LOAD 的最低 vaddr，向下按页对齐。 */
+    uint64_t ram_limit;  /* 所有 PT_LOAD 的最高 vaddr + memsz。 */
+    uint64_t exec_base;  /* PF_X 段的最低 vaddr，取指窗口下界。 */
+    uint64_t exec_limit; /* PF_X 段的最高 vaddr + memsz，取指窗口上界。 */
+    uint64_t phoff;      /* 段头表偏移，供 elf_load_segments 复用。 */
     uint16_t phnum;
 } ElfImage;
 
@@ -28,5 +28,5 @@ int elf_load_segments(const ElfImage *image, const uint8_t *buf, size_t size,
 
 /* 在 .symtab 中查符号地址；裸机静态链接产物没有 .dynsym。 */
 int elf_find_symbol(const uint8_t *buf, size_t size, const char *name,
-                    uint32_t *addr, const char **error);
+                    uint64_t *addr, const char **error);
 #endif

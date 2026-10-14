@@ -1,76 +1,20 @@
 #include "loader.h"
 #include <string.h>
 
-/* 项目自带一份最小 ELF32 定义，不依赖平台头文件，字段按小端从字节流读取。 */
-
-/* 结构尺寸。 */
-enum
-{
-    EHDR_SIZE = 52, /* Elf32_Ehdr */
-    PHDR_SIZE = 32, /* Elf32_Phdr */
-    SHDR_SIZE = 40, /* Elf32_Shdr */
-    SYM_SIZE = 16,  /* Elf32_Sym */
-};
-
-/* e_ident 索引与取值。 */
-enum
-{
-    EI_CLASS = 4,
-    EI_DATA = 5,
-    ELFCLASS32 = 1,
-    ELFDATA2LSB = 1,
-};
-
-/* Elf32_Ehdr 字段偏移。 */
-enum
-{
-    EHDR_TYPE = 16,
-    EHDR_MACHINE = 18,
-    EHDR_ENTRY = 24,
-    EHDR_PHOFF = 28,
-    EHDR_SHOFF = 32,
-    EHDR_PHENTSIZE = 42,
-    EHDR_PHNUM = 44,
-    EHDR_SHENTSIZE = 46,
-    EHDR_SHNUM = 48,
-};
-
-/* Elf32_Phdr 字段偏移。 */
-enum
-{
-    PHDR_TYPE = 0,
-    PHDR_OFFSET = 4,
-    PHDR_VADDR = 8,
-    PHDR_FILESZ = 16,
-    PHDR_MEMSZ = 20,
-    PHDR_FLAGS = 24,
-};
-
-/* Elf32_Shdr 字段偏移；SHDR_LEN 为 sh_size 字段本身的位置。 */
-enum
-{
-    SHDR_TYPE = 4,
-    SHDR_OFFSET = 16,
-    SHDR_LEN = 20,
-    SHDR_LINK = 24,
-};
-
-/* Elf32_Sym 字段偏移。 */
-enum
-{
-    SYM_NAME = 0,
-    SYM_VALUE = 4,
-};
-
-/* 常量取值。 */
-enum
-{
-    ET_EXEC = 2,
-    EM_RISCV = 243,
-    PT_LOAD = 1,
-    PF_X = 1,
-    SHT_SYMTAB = 2,
-};
+/* Only the ELF field layout varies with XLEN. */
+#if RISCV_XLEN == 64
+enum { EHDR_SIZE=64, PHDR_SIZE=56, SHDR_SIZE=64, SYM_SIZE=24,
+       E_PHOFF=32, E_SHOFF=40, E_FLAGS=48, E_SIZE=52, E_PHENT=54, E_PHNUM=56,
+       E_SHENT=58, E_SHNUM=60, P_FLAGS=4, P_OFFSET=8, P_ADDR=16, P_FILESZ=32,
+       P_MEMSZ=40, S_OFFSET=24, S_SIZE=32, S_LINK=40, S_ENT=56, Y_INFO=4,
+       Y_SHNDX=6, Y_VALUE=8 };
+#else
+enum { EHDR_SIZE=52, PHDR_SIZE=32, SHDR_SIZE=40, SYM_SIZE=16,
+       E_PHOFF=28, E_SHOFF=32, E_FLAGS=36, E_SIZE=40, E_PHENT=42, E_PHNUM=44,
+       E_SHENT=46, E_SHNUM=48, P_FLAGS=24, P_OFFSET=4, P_ADDR=8, P_FILESZ=16,
+       P_MEMSZ=20, S_OFFSET=16, S_SIZE=20, S_LINK=24, S_ENT=36, Y_INFO=12,
+       Y_SHNDX=14, Y_VALUE=4 };
+#endif
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -79,194 +23,152 @@ static uint16_t rd16(const uint8_t *p)
 
 static uint32_t rd32(const uint8_t *p)
 {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
-           (uint32_t)p[3] << 24;
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t rdaddr(const uint8_t *p)
+{
+#if RISCV_XLEN == 64
+    return rd32(p) | (uint64_t)rd32(p + 4) << 32;
+#else
+    return rd32(p);
+#endif
 }
 
 static int fail(const char **error, const char *message)
 {
-    if (error)
-        *error = message;
+    if (error) *error = message;
     return -1;
 }
 
-/* 段/节头表整体落在文件内，且单条记录长度符合预期。 */
-static int table_fits(uint32_t offset, uint32_t count, uint32_t entry_size,
-                      size_t size)
+static int fits(uint64_t offset, uint64_t length, size_t size)
 {
-    return offset <= size && (uint64_t)offset + (uint64_t)count * entry_size <= size;
+    return offset <= size && length <= size - offset;
 }
 
-/* ELF 文件头校验，返回段头表位置与数量。 */
-static int read_ehdr(const uint8_t *buf, size_t size, uint32_t *phoff,
-                     uint16_t *phnum, const char **error)
+static int header(const uint8_t *buf, size_t size, const char **error)
 {
-    if (size < EHDR_SIZE)
-        return fail(error, "file is smaller than an ELF header");
-    if (memcmp(buf, "\x7f" "ELF", 4))
-        return fail(error, "not an ELF file");
-    if (buf[EI_CLASS] != ELFCLASS32)
-        return fail(error, "only ELF32 images are supported");
-    if (buf[EI_DATA] != ELFDATA2LSB)
-        return fail(error, "only little-endian images are supported");
-    if (rd16(buf + EHDR_TYPE) != ET_EXEC)
-        return fail(error, "only executable ELF images are supported");
-    if (rd16(buf + EHDR_MACHINE) != EM_RISCV)
-        return fail(error, "ELF image is not built for RISC-V");
-    if (rd16(buf + EHDR_PHENTSIZE) != PHDR_SIZE)
-        return fail(error, "unexpected program header entry size");
-
-    *phoff = rd32(buf + EHDR_PHOFF);
-    *phnum = rd16(buf + EHDR_PHNUM);
-    if (!*phnum)
-        return fail(error, "ELF image has no program headers");
-    if (!table_fits(*phoff, *phnum, PHDR_SIZE, size))
-        return fail(error, "program header table is truncated");
+    if (size < EHDR_SIZE) return fail(error, "file is smaller than an ELF header");
+    if (memcmp(buf, "\x7f" "ELF", 4)) return fail(error, "not an ELF file");
+    if (buf[4] != (RISCV_XLEN == 64 ? 2 : 1))
+        return fail(error, "ELF class does not match RISCV_XLEN");
+    if (buf[5] != 1) return fail(error, "only little-endian images are supported");
+    if (buf[6] != 1 || rd32(buf + 20) != 1 || rd16(buf + E_SIZE) != EHDR_SIZE)
+        return fail(error, "invalid ELF header version or size");
+    if (rd16(buf + 16) != 2) return fail(error, "only executable ELF images are supported");
+    if (rd16(buf + 18) != 243) return fail(error, "ELF image is not built for RISC-V");
+    if (rd32(buf + E_FLAGS) & 7) return fail(error, "ELF requires unsupported compressed or floating-point ABI");
     return 0;
 }
 
 int elf_parse(const uint8_t *buf, size_t size, ElfImage *image, const char **error)
 {
-    uint32_t phoff;
-    uint16_t phnum;
-    if (read_ehdr(buf, size, &phoff, &phnum, error))
-        return -1;
-    uint32_t entry = rd32(buf + EHDR_ENTRY); /* 头部已确认在文件内 */
+    if (header(buf, size, error)) return -1;
+    uint64_t phoff = rdaddr(buf + E_PHOFF), entry = rdaddr(buf + 24);
+    uint16_t phnum = rd16(buf + E_PHNUM);
+    if (rd16(buf + E_PHENT) != PHDR_SIZE)
+        return fail(error, "unexpected program header entry size");
+    if (!phnum) return fail(error, "ELF image has no program headers");
+    if (!fits(phoff, (uint64_t)phnum * PHDR_SIZE, size))
+        return fail(error, "program header table is truncated");
 
-    /* 一次遍历同时统计取指窗口（PF_X 段）和 RAM 覆盖范围（全部段）。 */
     int loaded = 0, executable = 0;
-    uint32_t ram_lo = 0, ram_hi = 0, exec_lo = 0, exec_hi = 0;
-    for (uint16_t i = 0; i < phnum; i++)
-    {
+    uint64_t ram_lo = UINT64_MAX, ram_hi = 0, exec_lo = UINT64_MAX, exec_hi = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
         const uint8_t *ph = buf + phoff + (size_t)i * PHDR_SIZE;
-        if (rd32(ph + PHDR_TYPE) != PT_LOAD)
-            continue;
-        uint32_t offset = rd32(ph + PHDR_OFFSET);
-        uint32_t vaddr = rd32(ph + PHDR_VADDR);
-        uint32_t filesz = rd32(ph + PHDR_FILESZ);
-        uint32_t memsz = rd32(ph + PHDR_MEMSZ);
-        if (memsz < filesz)
-            return fail(error, "segment is smaller in memory than in the file");
-        if ((uint64_t)offset + filesz > size)
-            return fail(error, "segment extends past the end of the file");
-        /* 上界取 >= 2^32，保证 vaddr + memsz 在 32 位内不溢出。 */
-        if ((uint64_t)vaddr + memsz > UINT32_C(0xffffffff))
-            return fail(error, "segment extends past the 32-bit address space");
-
-        if (!loaded || vaddr < ram_lo)
-            ram_lo = vaddr;
-        if (!loaded || vaddr + memsz > ram_hi)
-            ram_hi = vaddr + memsz;
+        if (rd32(ph) != 1) continue;
+        uint64_t offset = rdaddr(ph + P_OFFSET), addr = rdaddr(ph + P_ADDR);
+        uint64_t filesz = rdaddr(ph + P_FILESZ), memsz = rdaddr(ph + P_MEMSZ);
+        if (memsz < filesz) return fail(error, "segment is smaller in memory than in the file");
+        if (!fits(offset, filesz, size)) return fail(error, "segment extends past the end of the file");
+        if (memsz > RV_MASK - addr) return fail(error, "segment address range overflows");
+        if (!memsz) continue;
+        if (addr < ram_lo) ram_lo = addr;
+        if (addr + memsz > ram_hi) ram_hi = addr + memsz;
         loaded = 1;
-
-        if (!(rd32(ph + PHDR_FLAGS) & PF_X))
-            continue;
-        if (!executable)
-        {
-            exec_lo = vaddr;
-            exec_hi = vaddr + memsz;
-            executable = 1;
-        }
-        else
-        {
-            /* 取指窗口是单一区间，可执行段之间不允许有空洞。 */
-            if (vaddr > exec_hi || vaddr + memsz < exec_lo)
-                return fail(error, "executable segments are not contiguous");
-            if (vaddr < exec_lo)
-                exec_lo = vaddr;
-            if (vaddr + memsz > exec_hi)
-                exec_hi = vaddr + memsz;
-        }
+        if (!(rd32(ph + P_FLAGS) & 1)) continue;
+        if (addr < exec_lo) exec_lo = addr;
+        if (addr + memsz > exec_hi) exec_hi = addr + memsz;
+        executable = 1;
     }
-    if (!loaded)
-        return fail(error, "ELF image has no loadable segment");
-    if (!executable)
-        return fail(error, "ELF image has no executable segment");
+    if (!loaded) return fail(error, "ELF image has no loadable segment");
+    if (!executable) return fail(error, "ELF image has no executable segment");
+    /* Check the union without assuming that program headers are sorted. */
+    uint64_t end = exec_lo;
+    while (end < exec_hi) {
+        uint64_t next = end;
+        for (uint16_t i = 0; i < phnum; i++) {
+            const uint8_t *ph = buf + phoff + (size_t)i * PHDR_SIZE;
+            uint64_t addr = rdaddr(ph + P_ADDR), memsz = rdaddr(ph + P_MEMSZ);
+            if (rd32(ph) == 1 && (rd32(ph + P_FLAGS) & 1) && addr <= end && addr + memsz > next)
+                next = addr + memsz;
+        }
+        if (next == end) return fail(error, "executable segments are not contiguous");
+        end = next;
+    }
+    if ((exec_lo | exec_hi | entry) & 3) return fail(error, "executable addresses must be 4-byte aligned");
     if (entry < exec_lo || entry >= exec_hi)
         return fail(error, "entry point lies outside the executable segments");
-
-    image->entry = entry;
-    image->ram_base = ram_lo & ~UINT32_C(0xfff); /* sim_memory_init 要求页对齐 */
-    image->ram_limit = ram_hi;
-    image->exec_base = exec_lo;
-    image->exec_limit = exec_hi;
-    image->phoff = phoff;
-    image->phnum = phnum;
+    *image = (ElfImage){entry, ram_lo & ~UINT64_C(0xfff), ram_hi,
+                        exec_lo, exec_hi, phoff, phnum};
     return 0;
 }
 
 int elf_load_segments(const ElfImage *image, const uint8_t *buf, size_t size,
                       SimMemory *memory, const char **error)
 {
-    for (uint16_t i = 0; i < image->phnum; i++)
-    {
+    if (!memory->ram || !fits(image->phoff, (uint64_t)image->phnum * PHDR_SIZE, size))
+        return fail(error, "invalid segment table or RAM");
+    for (uint16_t i = 0; i < image->phnum; i++) {
         const uint8_t *ph = buf + image->phoff + (size_t)i * PHDR_SIZE;
-        if (rd32(ph + PHDR_TYPE) != PT_LOAD)
-            continue;
-        uint32_t offset = rd32(ph + PHDR_OFFSET);
-        uint32_t vaddr = rd32(ph + PHDR_VADDR);
-        uint32_t filesz = rd32(ph + PHDR_FILESZ);
-        uint32_t memsz = rd32(ph + PHDR_MEMSZ);
-        /* elf_parse 已校验段在文件内，这里只需确认它落在 RAM 窗口内。 */
-        if ((uint64_t)offset + filesz > size)
+        if (rd32(ph) != 1) continue;
+        uint64_t offset = rdaddr(ph + P_OFFSET), addr = rdaddr(ph + P_ADDR);
+        uint64_t filesz = rdaddr(ph + P_FILESZ), memsz = rdaddr(ph + P_MEMSZ);
+        if (filesz > memsz || !fits(offset, filesz, size))
             return fail(error, "segment extends past the end of the file");
-        if (vaddr < memory->base ||
-            (uint64_t)vaddr + memsz > (uint64_t)memory->base + memory->size)
+        if (addr < memory->base || !fits(addr - memory->base, memsz, memory->size))
             return fail(error, "segment does not fit in RAM; raise --ram-size");
-
-        uint8_t *dest = memory->ram + (vaddr - memory->base);
-        memcpy(dest, buf + offset, filesz);
-        if (memsz > filesz)
-            memset(dest + filesz, 0, memsz - filesz);
+        uint8_t *dest = memory->ram + (addr - memory->base);
+        memcpy(dest, buf + offset, (size_t)filesz);
+        memset(dest + filesz, 0, (size_t)(memsz - filesz));
     }
     return 0;
 }
 
 int elf_find_symbol(const uint8_t *buf, size_t size, const char *name,
-                    uint32_t *addr, const char **error)
+                    uint64_t *addr, const char **error)
 {
-    if (size < EHDR_SIZE)
-        return fail(error, "file is smaller than an ELF header");
-    uint32_t shoff = rd32(buf + EHDR_SHOFF);
-    uint16_t shnum = rd16(buf + EHDR_SHNUM);
-    if (rd16(buf + EHDR_SHENTSIZE) != SHDR_SIZE || !shnum)
+    if (header(buf, size, error)) return -1;
+    uint64_t shoff = rdaddr(buf + E_SHOFF);
+    uint16_t shnum = rd16(buf + E_SHNUM);
+    if (rd16(buf + E_SHENT) != SHDR_SIZE || !shnum)
         return fail(error, "ELF image has no section header table");
-    if (!table_fits(shoff, shnum, SHDR_SIZE, size))
+    if (!fits(shoff, (uint64_t)shnum * SHDR_SIZE, size))
         return fail(error, "section header table is truncated");
-
-    for (uint16_t i = 0; i < shnum; i++)
-    {
+    for (uint16_t i = 0; i < shnum; i++) {
         const uint8_t *sh = buf + shoff + (size_t)i * SHDR_SIZE;
-        if (rd32(sh + SHDR_TYPE) != SHT_SYMTAB)
-            continue;
-        uint32_t str_index = rd32(sh + SHDR_LINK);
-        if (str_index >= shnum)
-            return fail(error, "symbol table links to a missing string table");
-        const uint8_t *str_sh = buf + shoff + (size_t)str_index * SHDR_SIZE;
-
-        uint32_t sym_off = rd32(sh + SHDR_OFFSET), sym_len = rd32(sh + SHDR_LEN);
-        uint32_t str_off = rd32(str_sh + SHDR_OFFSET), str_len = rd32(str_sh + SHDR_LEN);
-        if ((uint64_t)sym_off + sym_len > size ||
-            (uint64_t)str_off + str_len > size)
+        if (rd32(sh + 4) != 2) continue;
+        uint32_t link = rd32(sh + S_LINK);
+        if (link >= shnum) return fail(error, "symbol table links to a missing string table");
+        const uint8_t *str = buf + shoff + (size_t)link * SHDR_SIZE;
+        uint64_t sym_off = rdaddr(sh + S_OFFSET), sym_len = rdaddr(sh + S_SIZE);
+        uint64_t str_off = rdaddr(str + S_OFFSET), str_len = rdaddr(str + S_SIZE);
+        if (rdaddr(sh + S_ENT) != SYM_SIZE || sym_len % SYM_SIZE)
+            return fail(error, "invalid symbol table entry size");
+        if (!fits(sym_off, sym_len, size) || !fits(str_off, str_len, size))
             return fail(error, "symbol or string table is truncated");
-
-        for (uint32_t at = 0; at + SYM_SIZE <= sym_len; at += SYM_SIZE)
-        {
+        for (uint64_t at = 0; at < sym_len; at += SYM_SIZE) {
             const uint8_t *sym = buf + sym_off + at;
-            uint32_t name_at = rd32(sym + SYM_NAME);
-            if (name_at >= str_len)
-                continue;
+            uint32_t name_at = rd32(sym);
+            if (name_at >= str_len) continue;
             const char *text = (const char *)buf + str_off + name_at;
-            /* 名称必须以 NUL 结尾，否则整张表不可信。 */
-            if (!memchr(text, 0, str_len - name_at))
-                continue;
-            if (!strcmp(text, name))
-            {
-                *addr = rd32(sym + SYM_VALUE);
+            if (!memchr(text, 0, (size_t)(str_len - name_at))) continue;
+            if (!strcmp(text, name) && rd16(sym + Y_SHNDX)) {
+                *addr = rdaddr(sym + Y_VALUE);
                 return 0;
             }
         }
-        return fail(error, "symbol not found in ELF image");
     }
-    return fail(error, "ELF image has no symbol table");
+    return fail(error, "symbol not found in ELF image or no symbol table");
 }
