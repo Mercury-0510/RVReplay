@@ -5,10 +5,10 @@
 ## 当前状态
 
 - 单核、单发射、顺序执行，支持数据相关停顿和分支冲刷。
-- 实现 RV32I/RV64I、乘除法、原子指令，以及 CSR 访问和 M/S/U 特权级骨架；同步异常进入 `mtvec` 陷阱处理程序，`mret` 可返回。
+- 实现 RV32I/RV64I、乘除法、原子指令，以及 CSR 访问和完整的 S 模式语义：`sstatus`/`sie`/`sip` 别名、`stvec`/`sepc`/`scause`/`stval`/`sscratch`/`satp`、异常与中断委托（`medeleg`/`mideleg`）、`ECALL` 按特权级区分原因、`SRET`、PMP（TOR/NA4/NAPOT）和 `WFI`；陷阱可进入 M 或委托给 S，`mret`/`sret` 均可返回。
 - 支持匹配所选位宽的小端 ELF32（ILP32）或 ELF64（LP64）与原始二进制装载、提交与异常轨迹、定向测试和部分 RV32/RV64IM 指令的 Spike 差分。
 
-目前用于 RV32/RV64 裸机程序验证，尚不能启动 xv6。支持物理地址访存、M 模式定时中断和自定义轮询 UART；暂不实现 MMU、S 模式陷阱/中断、PLIC 和磁盘设备。原子操作在 RV32 下支持 `.W`，RV64 下还支持 `.D`，通过总线访问 ELF 装载的程序内存。
+目前用于 RV32/RV64 裸机程序验证，尚不能启动 xv6。支持物理地址访存、M 模式定时中断和自定义轮询 UART；S 模式中断源、PLIC、MMU/Sv39 和磁盘设备尚未实现，`satp` 目前只保存数值。原子操作在 RV32 下支持 `.W`，RV64 下还支持 `.D`，通过总线访问 ELF 装载的程序内存。
 
 ## 快速开始
 
@@ -64,7 +64,7 @@ python3 tools/trace_csv.py out/trace.log -o out/trace.csv
 
 打开 `out/trace.csv`，查看各周期、各阶段的 PC 和机器码。这条路径需要默认构建（`ENABLE_TRACE=ON`）。
 
-镜像位宽必须匹配模拟器：RV32 使用 ELF32/ILP32，RV64 使用 ELF64/LP64。裸镜像用 `--base` 指定装载地址；不支持压缩或浮点指令。完整参数可通过 `./build/sim --help` 查看。
+镜像位宽必须匹配模拟器：RV32 使用 ELF32/ILP32，RV64 使用 ELF64/LP64。裸镜像用 `--base` 指定装载地址；不支持压缩或浮点指令。`--throttle N` 让模拟器按每秒 N 个模拟周期运行（省略或 0 表示全速），用于在终端里现场演示串口交互——否则模拟器会在毫秒内跑完，来不及输入。完整参数可通过 `./build/sim --help` 查看。
 
 ## 项目结构
 
