@@ -1,5 +1,6 @@
 #include "core_internal.h"
 #include "cpu_state.h"
+#include "csr.h"
 
 void in_core_invalidate_reservation(INCore *core, uint64_t address, unsigned width)
 {
@@ -41,8 +42,12 @@ void in_core_atomic_memory(INCore *core)
     unsigned width = 1u << ((l->insn >> 12) & 7);
     RISCVSIMCPUState *cpu = core->simcpu;
     if (l->atomic_phase == ATOMIC_READ) {
+        unsigned need = op == 2 ? PMP_ACCESS_LOAD
+                      : op == 3 ? PMP_ACCESS_STORE : PMP_ACCESS_AMO;
         if (l->mem_addr & (width - 1))
             l->exception = op == 2 ? 5 : 7;
+        else if (!csr_pmp_ok(cpu, l->mem_addr, width, need))
+            l->exception = op == 2 ? 6 : 8;
         else if (core->bus.probe
                  ? core->bus.probe(core->bus.opaque, l->mem_addr, width, 3)
                  : (!core->data || l->mem_addr > core->data_size ||

@@ -18,11 +18,13 @@
 static const char USAGE[] =
     ARCH_NAME " simulator\n"
     "sim IMAGE [--trace-json FILE] [--base ADDRESS] [--ram-size BYTES]\n"
-    "    [--max-cycles N] [--stop-pc ADDRESS|SYMBOL] [--stage-trace]\n"
+    "    [--max-cycles N] [--throttle CYCLES_PER_SEC]\n"
+    "    [--stop-pc ADDRESS|SYMBOL] [--stage-trace]\n"
     "IMAGE is a matching ELF executable or a raw little-endian RISC-V image;\n"
     "raw images load at --base, ELF images use the addresses they carry.\n"
     "SYMBOL is looked up in the ELF symbol table.\n"
     "Image end drains the pipeline; stop-pc stops AFTER retirement.\n"
+    "Throttle slows the simulation to CYCLES_PER_SEC for live terminal demos.\n"
 #if !ENABLE_TRACE
     "This build has tracing disabled; --stage-trace and --trace-json are rejected.\n"
 #endif
@@ -55,6 +57,7 @@ enum
     OPT_BASE,
     OPT_RAM_SIZE,
     OPT_MAX_CYCLES,
+    OPT_THROTTLE,
     OPT_STOP_PC,
     OPT_STAGE_TRACE
 };
@@ -66,6 +69,7 @@ static const OptionSpec OPTION_SPECS[] = {
     {"--base", 1, OPT_BASE},
     {"--ram-size", 1, OPT_RAM_SIZE},
     {"--max-cycles", 1, OPT_MAX_CYCLES},
+    {"--throttle", 1, OPT_THROTTLE},
     {"--stop-pc", 1, OPT_STOP_PC},
 };
 
@@ -143,6 +147,14 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
                 return PARSE_ERROR;
             }
             cfg->cycles = parsed;
+            break;
+        case OPT_THROTTLE:
+            if (cli_parse_number(value, &parsed))
+            {
+                fprintf(stderr, "invalid --throttle: %s\n", value);
+                return PARSE_ERROR;
+            }
+            cfg->throttle = parsed;
             break;
         default:
             if (cfg->image)

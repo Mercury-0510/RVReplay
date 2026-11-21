@@ -10,12 +10,14 @@ typedef struct SimMachineSetup {
     CoreConfig config;
     FILE *commit_trace;
     int stage_trace;
+    uint64_t throttle; /* 0 = 全速运行；非 0 = 每秒推进的模拟周期数 */
 } SimMachineSetup;
 
 typedef struct SimMachine {
     RISCVSIMCPUState cpu;
     INCore core;
     SimMemory *memory;
+    uint64_t throttle;
 } SimMachine;
 
 typedef enum SimMachineResult {

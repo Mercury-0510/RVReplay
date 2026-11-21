@@ -14,6 +14,7 @@ typedef struct CliConfig
     uint64_t load_base;
     size_t ram_size;
     uint64_t cycles;
+    uint64_t throttle; /* --throttle：每秒推进多少个模拟周期，0 = 不限速 */
     int load_base_given;
     int stage_trace;
 } CliConfig;

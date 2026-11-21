@@ -1,4 +1,5 @@
 #include "core_internal.h"
+#include "csr.h"
 #include "../utils/trace.h"
 
 void in_core_memory(INCore *core)
@@ -23,6 +24,9 @@ void in_core_memory(INCore *core)
     l->mem_addr = address;
     if (address & (width - 1))
         l->exception = op == OPCODE_LOAD ? 5 : 7;
+    else if (!csr_pmp_ok(core->simcpu, address, width,
+                         op == OPCODE_LOAD ? PMP_ACCESS_LOAD : PMP_ACCESS_STORE))
+        l->exception = op == OPCODE_LOAD ? 6 : 8;
     else if (core->bus.probe
              ? core->bus.probe(core->bus.opaque, address, width, op == OPCODE_STORE)
              : (!core->data || address > core->data_size || width > core->data_size - address))

@@ -3,14 +3,51 @@
 #include "cpu_state.h"
 #include "../utils/trace.h"
 
+/* 判断异常/中断是否委托给 S 模式：M 模式自己处理，其余按 medeleg/mideleg 位判断。 */
+static int trap_delegated(const RISCVSIMCPUState *cpu, uint64_t cause)
+{
+    if (cpu->priv == PRIV_M)
+        return 0;
+    int is_interrupt = (cause & RV_SIGN) != 0;
+    uint64_t code = cause & ~RV_SIGN;
+    if (code >= (RISCV_XLEN == 64 ? 64u : 32u))
+        return 0;
+    uint64_t mask = is_interrupt ? cpu->csr[CSR_MIDELEG] : cpu->csr[CSR_MEDELEG];
+    return (int)((mask >> code) & 1u);
+}
+
 int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
 {
     RISCVSIMCPUState *cpu = core->simcpu;
     uint64_t status = cpu->csr[CSR_MSTATUS];
+    int delegated = trap_delegated(cpu, cause);
 
     cpu->trap_cause = cause;
     cpu->trap_pc = pc;
     cpu->trap_value = tval;
+
+    if (delegated)
+    {
+        /* 委托给 S 模式：保存到 sepc/scause/stval，SPIE<-SIE，SIE<-0，SPP<-当前模式。 */
+        uint64_t next = status & ~(MSTATUS_SPIE | MSTATUS_SIE | MSTATUS_SPP);
+        if (!cpu->csr[CSR_STVEC])
+        {
+            cpu->trapped = core->halted = 1;
+            return 1;
+        }
+        if (status & MSTATUS_SIE)
+            next |= MSTATUS_SPIE;
+        if (cpu->priv == PRIV_S)
+            next |= MSTATUS_SPP;
+        cpu->csr[CSR_MSTATUS] = next;
+        cpu->csr[CSR_SEPC] = pc & MEPC_MASK;
+        cpu->csr[CSR_SCAUSE] = cause;
+        cpu->csr[CSR_STVAL] = tval;
+        cpu->priv = PRIV_S;
+        core->fetch_pc = cpu->csr[CSR_STVEC] & ~MTVEC_MODE_MASK;
+        core->fetch_done = 0;
+        return 1;
+    }
 
     if (!cpu->csr[CSR_MTVEC])
     {
@@ -68,6 +105,11 @@ int in_core_commit(INCore *core)
     {
         unsigned width = 1u << ((l->insn >> 12) & 3);
         uint64_t address = rv_word(l->result);
+        if (!csr_pmp_ok(core->simcpu, address, width, PMP_ACCESS_STORE)) {
+            l->exception = 8;
+            l->tval = address;
+            return enter_trap(core, l);
+        }
         if (core->bus.write) {
             if (core->bus.write(core->bus.opaque, address, width, l->rs2_value)) {
                 l->exception = 8; l->tval = address;
@@ -94,6 +136,24 @@ int in_core_commit(INCore *core)
                                 (status & MSTATUS_MPIE ? MSTATUS_MIE : 0) |
                                 MSTATUS_MPIE;
         target = cpu->csr[CSR_MEPC] & MEPC_MASK;
+        redirect = 1;
+    }
+    if (l->insn == INSN_SRET)
+    {
+        RISCVSIMCPUState *cpu = core->simcpu;
+        if (cpu->priv < PRIV_S)
+        {
+            l->exception = 3;
+            l->tval = l->insn;
+            return enter_trap(core, l);
+        }
+        /* S 模式陷阱返回：SIE<-SPIE，SPIE<-1，SPP<-0，模式由 SPP 决定。 */
+        uint64_t status = cpu->csr[CSR_MSTATUS];
+        cpu->csr[CSR_MSTATUS] = (status & ~(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP)) |
+                                (status & MSTATUS_SPIE ? MSTATUS_SIE : 0) |
+                                MSTATUS_SPIE;
+        cpu->priv = (status & MSTATUS_SPP) ? PRIV_S : PRIV_U;
+        target = cpu->csr[CSR_SEPC] & MEPC_MASK;
         redirect = 1;
     }
 

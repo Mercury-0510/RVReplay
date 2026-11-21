@@ -1,5 +1,6 @@
 #include "core_internal.h"
 #include "cpu_state.h"
+#include "csr.h"
 
 static int pending(CPUStage stage, unsigned reg)
 {
@@ -121,10 +122,16 @@ void in_core_decode(INCore *core)
         if (f3 == 0)
         {
             if (i == INSN_ECALL)
-                l->exception = 12;
+            {
+                /* ECALL 的陷阱原因码取决于发起时的特权级：U=8、S=9、M=11。
+                 * 级间锁存器里的异常码统一为 cause+1。 */
+                unsigned cause = core->simcpu->priv == PRIV_M ? 11u
+                               : core->simcpu->priv == PRIV_S ? 9u : 8u;
+                l->exception = (int)cause + 1;
+            }
             else if (i == INSN_EBREAK)
                 l->exception = 4;
-            else if (i != INSN_MRET)
+            else if (i != INSN_MRET && i != INSN_SRET && i != INSN_WFI)
                 legal = 0;
 
             l->tval = i == INSN_EBREAK ? l->pc : 0;

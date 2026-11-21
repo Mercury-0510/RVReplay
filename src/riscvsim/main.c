@@ -207,6 +207,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         .commit_trace = out,
         .stage_trace = cfg->stage_trace,
         .config = config,
+        .throttle = cfg->throttle,
     });
     SimMachineResult result = sim_machine_run(&machine, cfg->cycles);
     int status = result == SIM_MACHINE_TRAP ? STATUS_TRAP

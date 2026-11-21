@@ -1,4 +1,5 @@
 #include "core_internal.h"
+#include "csr.h"
 #include "../utils/trace.h"
 
 void in_core_fetch(INCore *core)
@@ -24,6 +25,12 @@ void in_core_fetch(INCore *core)
     }
     else if (pc < core->program_base || offset / 4 >= core->program_size)
     {
+        l->exception = 2;
+        l->tval = pc;
+    }
+    else if (!csr_pmp_ok(core->simcpu, pc, 4, PMP_ACCESS_FETCH))
+    {
+        /* S/U 模式下取指被 PMP 拒绝：指令访问异常（cause 1）。 */
         l->exception = 2;
         l->tval = pc;
     }

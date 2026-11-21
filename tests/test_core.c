@@ -1,5 +1,6 @@
 #include "test_util.h"
 #include "core/core.h"
+#include "core/core_internal.h"
 #include "core/cpu_state.h"
 #include <string.h>
 #include "core/csr.h"
@@ -8,6 +9,13 @@ static INCore core;
 static RISCVSIMCPUState cpu;
 static uint8_t ram[64];
 static unsigned cases;
+static int priv_demo;
+
+static void demo_line(const char *text)
+{
+    if (priv_demo)
+        printf("%s\n", text);
+}
 
 static void setup(const uint32_t *p, size_t n)
 {
@@ -29,6 +37,274 @@ static void alu(uint32_t insn, uint64_t a, uint64_t b, uint64_t expected)
     CHECK(core.stats.execute_stalls == latency - 1);
     CHECK(cpu.regs[3] == expected && cpu.regs[0] == 0);
 }
+/* ---------- 特权模式：S 模式 CSR、异常委托、SRET、PMP、WFI ---------- */
+
+static void pmp_allow_all(void)
+{
+    csr_store(&cpu, CSR_PMPCFG0, 0x0f); /* TOR + R/W/X */
+    csr_store(&cpu, CSR_PMPADDR0, PMPADDR_MASK);
+}
+
+static void setup_priv(uint32_t priv, const uint32_t *prog, size_t count)
+{
+    setup(prog, count);
+    cpu.priv = priv;
+    cpu.csr[CSR_MTVEC] = BASE + 0x40;
+    cpu.csr[CSR_STVEC] = BASE + 0x40;
+    core.config.stop_pc = BASE + 0x40;
+    core.config.stop_pc_valid = 1;
+}
+
+static void test_sstatus_aliases(void)
+{
+    demo_line("[特权演示] 1/6 S 模式寄存器与别名");
+    uint64_t v;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.priv = PRIV_M;
+
+    csr_store(&cpu, CSR_SSTATUS, MSTATUS_SIE | MSTATUS_SPP);
+    CHECK(cpu.csr[CSR_MSTATUS] == (MSTATUS_SIE | MSTATUS_SPP));
+    CHECK(csr_read(&cpu, CSR_SSTATUS, &v) == 0 && v == (MSTATUS_SIE | MSTATUS_SPP));
+    csr_store(&cpu, CSR_MSTATUS, MSTATUS_MIE | MSTATUS_SIE);
+    CHECK(csr_read(&cpu, CSR_SSTATUS, &v) == 0 && v == MSTATUS_SIE);
+
+    csr_store(&cpu, CSR_SIE, MIP_SSIP | MIP_STIP | MIP_SEIP);
+    CHECK(csr_read(&cpu, CSR_SIE, &v) == 0 && v == (MIP_SSIP | MIP_STIP | MIP_SEIP));
+    csr_store(&cpu, CSR_SIE, MIP_MTIP); /* S 中断使能寄存器不暴露 M 级位 */
+    CHECK(csr_read(&cpu, CSR_SIE, &v) == 0 && v == 0);
+
+    csr_store(&cpu, CSR_MEDELEG, 0x1ff);
+    CHECK(cpu.csr[CSR_MEDELEG] == 0x1ff);
+    csr_store(&cpu, CSR_MIDELEG, 0x3ff);
+    CHECK(cpu.csr[CSR_MIDELEG] == S_INTERRUPT_BITS);
+
+    csr_store(&cpu, CSR_STVEC, UINT64_MAX);
+    CHECK(cpu.csr[CSR_STVEC] == (RV_MASK & ~MTVEC_MODE_MASK));
+    csr_store(&cpu, CSR_SEPC, UINT64_MAX);
+    CHECK(cpu.csr[CSR_SEPC] == MEPC_MASK);
+    csr_store(&cpu, CSR_PMPCFG0, 0xff);
+    CHECK((cpu.csr[CSR_PMPCFG0] & 0xff) == 0x1f);
+    csr_store(&cpu, CSR_PMPADDR0, UINT64_MAX);
+    CHECK(cpu.csr[CSR_PMPADDR0] == PMPADDR_MASK);
+    cases++;
+
+    demo_line("  → OK：sstatus / sie / sip 与 M 模式寄存器映射正确");
+}
+
+static void test_pmp(void)
+{
+    demo_line("[特权演示] 2/6 内存访问保护（PMP）");
+    uint32_t prog[32];
+
+    /* M 模式不受 PMP 限制 */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = imm(0x13, 7, 0, 0, 7);
+    prog[16] = imm(0x13, 7, 0, 0, 9); /* 陷阱处理程序标记 */
+    setup(prog, 1);
+    csr_store(&cpu, CSR_PMPCFG0, 0);
+    run();
+    CHECK(!cpu.trapped && cpu.regs[7] == 7);
+
+    /* S 模式无 PMP 配置：取指被拒绝，进入 M 模式陷阱（cause 1） */
+    setup_priv(PRIV_S, prog, 32);
+    run();
+    CHECK(core.halted && !cpu.trapped);
+    CHECK(cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 1);
+    CHECK(cpu.csr[CSR_MEPC] == BASE && cpu.regs[7] == 9);
+
+    /* S 模式配置 TOR 全放行：正常执行 */
+    setup_priv(PRIV_S, prog, 32);
+    pmp_allow_all();
+    core.config.stop_pc = BASE;
+    run();
+    CHECK(!cpu.trapped && cpu.regs[7] == 7 && cpu.priv == PRIV_S);
+
+    /* S 模式只有 R/X：存数触发 store access fault（cause 7） */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = imm(0x13, 1, 0, 0, 0);
+    prog[1] = store(2, 2, 1, 0);
+    prog[16] = imm(0x13, 7, 0, 0, 9);
+    setup_priv(PRIV_S, prog, 32);
+    csr_store(&cpu, CSR_PMPCFG0, 0x0d); /* TOR + R/X，无 W */
+    csr_store(&cpu, CSR_PMPADDR0, PMPADDR_MASK);
+    run();
+    CHECK(core.halted && cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 7);
+    CHECK(cpu.csr[CSR_MTVAL] == 0);
+
+    /* S 模式只有 X：取数触发 load access fault（cause 5） */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = imm(0x13, 1, 0, 0, 0);
+    prog[1] = imm(0x03, 3, 2, 1, 0);
+    prog[16] = imm(0x13, 7, 0, 0, 9);
+    setup_priv(PRIV_S, prog, 32);
+    csr_store(&cpu, CSR_PMPCFG0, 0x0c); /* TOR + X only */
+    csr_store(&cpu, CSR_PMPADDR0, PMPADDR_MASK);
+    run();
+    CHECK(core.halted && cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 5);
+    cases++;
+
+    demo_line("  → OK：M 模式不受限；S 模式未配置取指被拒、配置后放行、越权读写被拒");
+}
+
+static void ecall_case(uint32_t priv, uint64_t medeleg, uint32_t target)
+{
+    uint32_t prog[32];
+    memset(prog, 0, sizeof(prog));
+    prog[0] = 0x00000073; /* ecall */
+    prog[16] = imm(0x13, 7, 0, 0, 9);
+    setup_priv(priv, prog, 32);
+    cpu.csr[CSR_MEDELEG] = medeleg;
+    if (priv != PRIV_M)
+        pmp_allow_all(); /* U/S 取指需要 PMP 放行 */
+    if (target == PRIV_S)
+    {
+        cpu.csr[CSR_MSTATUS] = MSTATUS_SIE;
+        pmp_allow_all();
+    }
+    run();
+    CHECK(core.halted && !cpu.trapped);
+    CHECK(cpu.priv == target);
+    if (target == PRIV_S)
+    {
+        uint64_t cause = priv == PRIV_U ? UINT64_C(8) : UINT64_C(9);
+        CHECK(cpu.csr[CSR_SCAUSE] == cause);
+        CHECK(cpu.csr[CSR_SEPC] == BASE);
+        CHECK((cpu.csr[CSR_MSTATUS] & MSTATUS_SPIE) != 0);
+        CHECK((cpu.csr[CSR_MSTATUS] & MSTATUS_SIE) == 0);
+        CHECK(((cpu.csr[CSR_MSTATUS] & MSTATUS_SPP) != 0) == (priv == PRIV_S));
+    }
+    else
+    {
+        uint64_t cause = priv == PRIV_M ? UINT64_C(11)
+                       : priv == PRIV_S ? UINT64_C(9) : UINT64_C(8);
+        CHECK(cpu.csr[CSR_MCAUSE] == cause);
+        CHECK(cpu.csr[CSR_MEPC] == BASE);
+    }
+    cases++;
+}
+
+static void test_ecall_privilege(void)
+{
+    demo_line("[特权演示] 3/6 系统调用原因按特权级区分");
+    ecall_case(PRIV_U, 0, PRIV_M);
+    ecall_case(PRIV_S, 0, PRIV_M);
+    ecall_case(PRIV_M, 0, PRIV_M);
+    ecall_case(PRIV_U, UINT64_C(1) << 8, PRIV_S);
+    ecall_case(PRIV_S, UINT64_C(1) << 9, PRIV_S);
+
+    demo_line("  → OK：U=8、S=9、M=11；委托后 U→S");
+}
+
+static void test_sret(void)
+{
+    demo_line("[特权演示] 4/6 陷阱返回（SRET）");
+    uint32_t prog[32];
+
+    /* 1) U 模式执行 SRET：非法指令（cause 2） */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = 0x10200073;
+    prog[16] = imm(0x13, 7, 0, 0, 9);
+    setup_priv(PRIV_U, prog, 32);
+    pmp_allow_all();
+    run();
+    CHECK(core.halted && cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 2);
+
+    /* 2) 委托的 ECALL 进入 S，处理程序调整 sepc 后 SRET 回到 U */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = 0x00000073;                     /* ecall */
+    prog[1] = imm(0x13, 7, 0, 0, 7);          /* 返回后 x7=7 */
+    prog[4] = imm(0x13, 1, 0, 0, 4);          /* 处理程序：x1=4 */
+    prog[5] = csr(CSR_F3_RS, 0, 1, CSR_SEPC); /* sepc |= 4 */
+    prog[6] = 0x10200073;                     /* sret */
+    setup_priv(PRIV_U, prog, 32);
+    cpu.csr[CSR_MEDELEG] = UINT64_C(1) << 8;
+    cpu.csr[CSR_STVEC] = BASE + 16; /* 处理程序在 BASE+16 */
+    pmp_allow_all();
+    core.config.stop_pc = BASE + 4;
+    run();
+    CHECK(!cpu.trapped);
+    CHECK(cpu.priv == PRIV_U && cpu.regs[7] == 7);
+    CHECK(cpu.csr[CSR_SCAUSE] == 8 && cpu.csr[CSR_SEPC] == BASE + 4);
+
+    /* 3) S 模式 SRET：SIE<-SPIE，SPP 决定返回 U 还是 S */
+    memset(prog, 0, sizeof(prog));
+    prog[0] = 0x10200073;            /* sret */
+    prog[1] = imm(0x13, 7, 0, 0, 7); /* 返回到这里 */
+    setup_priv(PRIV_S, prog, 32);
+    cpu.csr[CSR_MSTATUS] = MSTATUS_SPIE | MSTATUS_SPP;
+    cpu.csr[CSR_SEPC] = BASE + 4;
+    pmp_allow_all();
+    core.config.stop_pc = BASE + 4;
+    run();
+    CHECK(!cpu.trapped);
+    CHECK(cpu.priv == PRIV_S && cpu.regs[7] == 7);
+    CHECK(cpu.csr[CSR_MSTATUS] == (MSTATUS_SIE | MSTATUS_SPIE));
+    cases++;
+
+    demo_line("  → OK：S 模式返回恢复 SIE/SPIE/SPP；U 模式执行报非法指令");
+}
+
+static void test_wfi(void)
+{
+    demo_line("[特权演示] 5/6 空闲指令（WFI）");
+    const uint32_t prog[] = {0x10500073, imm(0x13, 7, 0, 0, 7)};
+    setup(prog, 2);
+    run();
+    CHECK(!cpu.trapped && core.stats.retired == 2 && cpu.regs[7] == 7);
+    cases++;
+
+    demo_line("  → OK：合法退休");
+}
+
+static void test_trap_delegation(void)
+{
+    demo_line("[特权演示] 6/6 异常/中断委托路由");
+    uint32_t prog[2] = {0x00000013, 0x00000013};
+
+    /* 异常委托到 S 模式 */
+    setup(prog, 2);
+    cpu.priv = PRIV_U;
+    cpu.csr[CSR_MEDELEG] = UINT64_C(1) << 8;
+    cpu.csr[CSR_STVEC] = BASE + 0x80;
+    in_core_enter_trap(&core, 8, BASE + 0x10, 0x1234);
+    CHECK(cpu.priv == PRIV_S);
+    CHECK(cpu.csr[CSR_SCAUSE] == 8 && cpu.csr[CSR_SEPC] == BASE + 0x10);
+    CHECK(cpu.csr[CSR_STVAL] == 0x1234);
+    CHECK(core.fetch_pc == BASE + 0x80);
+
+    /* 中断委托到 S 模式：软件中断 SSIP(bit1) */
+    setup(prog, 2);
+    cpu.priv = PRIV_S;
+    cpu.csr[CSR_MIDELEG] = MIP_SSIP;
+    cpu.csr[CSR_STVEC] = BASE + 0x80;
+    in_core_enter_trap(&core, RV_SIGN | 1, BASE + 0x20, 0);
+    CHECK(cpu.priv == PRIV_S && cpu.csr[CSR_SCAUSE] == (RV_SIGN | 1));
+
+    /* M 模式的异常从不委托 */
+    setup(prog, 2);
+    cpu.csr[CSR_MEDELEG] = UINT64_MAX;
+    cpu.csr[CSR_MTVEC] = BASE + 0x80;
+    in_core_enter_trap(&core, 8, BASE + 0x30, 0);
+    CHECK(cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 8);
+    cases++;
+
+    demo_line("  → OK：可委托给 S 模式；M 模式异常不委托");
+}
+
+static void test_privileged_modes(void)
+{
+    demo_line("[特权演示] 开始运行 6 组特权模式用例");
+    test_sstatus_aliases();
+    test_pmp();
+    test_ecall_privilege();
+    test_sret();
+    test_wfi();
+    test_trap_delegation();
+
+    demo_line("特权模式演示：6 组全部通过");
+}
+
+
 #if RISCV_XLEN == 64
 static void test_alu(void)
 {
@@ -858,11 +1134,13 @@ static void test_traps(void)
     test_trap_entry_and_return();
     test_status_stack();
     test_write_masks();
+    test_privileged_modes();
     printf("TRAPS: %u directed cases passed\n", cases);
 }
 
 int main(void)
 {
+    priv_demo = getenv("PRIV_DEMO") != NULL;
     test_integer(); test_atomic(); test_csrs(); test_traps();
     return 0;
 }
@@ -870,6 +1148,7 @@ int main(void)
 #else
 int main(void)
 {
+    priv_demo = getenv("PRIV_DEMO") != NULL;
     alu(reg(0,0), UINT32_MAX, 1, 0);
     alu(reg(1,0), 1, 33, 2);
     alu(reg(5,32), 0x80000000, 31, UINT32_MAX);
@@ -910,7 +1189,8 @@ int main(void)
     CHECK(csr_read(&cpu,CSR_CYCLEH,&value)==0 && value==0x12345678);
     csr_store(&cpu,CSR_MSCRATCH,UINT64_MAX);
     CHECK(csr_read(&cpu,CSR_MSCRATCH,&value)==0 && value==UINT32_MAX);
-    printf("RV32IMA: %u directed cases passed\n",cases);
+    test_privileged_modes();
+    printf("RV32IMA: %u directed cases passed (incl. privileged modes)\n",cases);
     return 0;
 }
 #endif
