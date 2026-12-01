@@ -1,4 +1,4 @@
-/* RV64IMA only。每条源寄存器都显式初始化，避免复位后的未知值混进差分比较。 */
+/* RV32/RV64IMA。每条源寄存器都显式初始化，避免复位后的未知值混进差分比较。 */
 .section .text.init
 .globl _start, test_done
 _start:

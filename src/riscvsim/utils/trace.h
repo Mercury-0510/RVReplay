@@ -15,12 +15,14 @@ struct INCore;
 /* 根据 trace 开关输出阶段状态，不修改核心数据。 */
 void trace_stage(const struct INCore *core, const char *name, CPUStage stage);
 
-void trace_commit(const struct INCore *core, int trap);
+void trace_commit(const struct INCore *core, int trap, unsigned priv);
+void trace_interrupt(const struct INCore *core, uint64_t pc);
 #else
-/* 关闭时调用点原样保留，整句消失。用宏而非空函数：CPUStage 有 76 字节，按值
- * 传参的拷贝在 -O0 下连 static inline 空函数都省不掉，只有宏能让实参求值一起
+/* 关闭时调用点原样保留，整句消失。用宏而非空函数：CPUStage 按值传参的整块
+ * 拷贝在 -O0 下连 static inline 空函数都省不掉，只有宏能让实参求值一起
  * 消失。代价是实参不再求值，所以调用点只能传无副作用的表达式。 */
 #define trace_stage(core, name, stage) ((void)0)
-#define trace_commit(core, trap) ((void)0)
+#define trace_commit(core, trap, priv) ((void)0)
+#define trace_interrupt(core, pc) ((void)0)
 #endif
 #endif

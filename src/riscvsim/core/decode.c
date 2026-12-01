@@ -131,6 +131,8 @@ void in_core_decode(INCore *core)
             }
             else if (i == INSN_EBREAK)
                 l->exception = 4;
+            else if ((i & SFENCE_VMA_MASK) == INSN_SFENCE_VMA)
+                use1 = use2 = 1;
             else if (i != INSN_MRET && i != INSN_SRET && i != INSN_WFI)
                 legal = 0;
 

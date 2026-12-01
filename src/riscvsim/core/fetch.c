@@ -1,5 +1,6 @@
 #include "core_internal.h"
 #include "csr.h"
+#include "mmu.h"
 #include "../utils/trace.h"
 
 void in_core_fetch(INCore *core)
@@ -10,7 +11,8 @@ void in_core_fetch(INCore *core)
     uint64_t pc = core->fetch_pc;
     uint64_t offset = pc - core->program_base;
 
-    if (!(pc & 3) && (uint64_t)offset == (uint64_t)core->program_size * 4)
+    if (!core->config.unrestricted_fetch && !(pc & 3) &&
+        (uint64_t)offset == (uint64_t)core->program_size * 4)
     {
         core->fetch_done = 1;
         return;
@@ -23,29 +25,33 @@ void in_core_fetch(INCore *core)
         l->exception = 1;
         l->tval = pc;
     }
-    else if (pc < core->program_base || offset / 4 >= core->program_size)
+    else if (!core->config.unrestricted_fetch &&
+             (pc < core->program_base || offset / 4 >= core->program_size))
     {
-        l->exception = 2;
-        l->tval = pc;
-    }
-    else if (!csr_pmp_ok(core->simcpu, pc, 4, PMP_ACCESS_FETCH))
-    {
-        /* S/U 模式下取指被 PMP 拒绝：指令访问异常（cause 1）。 */
         l->exception = 2;
         l->tval = pc;
     }
     else
     {
         core->fetch_index = offset / 4;
-        if (core->bus.read) {
+        uint64_t pa;
+        int cause = mmu_translate(core, pc, 4, MMU_FETCH, 1, &pa);
+        if (cause)
+        {
+            l->exception = cause + 1;
+            l->tval = pc;
+        }
+        else if (core->bus.read) {
             uint64_t insn = 0;
-            if (core->bus.probe(core->bus.opaque, pc, 4, 2) ||
-                core->bus.read(core->bus.opaque, pc, 4, &insn)) {
+            if (core->bus.read(core->bus.opaque, pa, 4, &insn)) {
                 l->exception = 2; l->tval = pc;
             }
             l->insn = (uint32_t)insn;
-        } else {
+        } else if (pc >= core->program_base && offset / 4 < core->program_size) {
             l->insn = core->program[core->fetch_index];
+        } else {
+            l->exception = 2;
+            l->tval = pc;
         }
         core->fetch_index++;
     }

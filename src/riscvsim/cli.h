@@ -11,6 +11,8 @@ typedef struct CliConfig
     const char *image;
     const char *trace;
     const char *stop;
+    const char *disk;
+    int disk_readonly;
     uint64_t load_base;
     size_t ram_size;
     uint64_t cycles;

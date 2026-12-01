@@ -8,3 +8,6 @@
 *.jsonl text eol=lf
 *.yml   text eol=lf
 *.yaml  text eol=lf
+
+# 补丁的上下文行保留前导空格和 Makefile 制表符，不按源码检查空白
+*.patch text eol=lf -whitespace

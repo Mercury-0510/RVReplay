@@ -1,4 +1,4 @@
-"""RV64IMA 展示用反汇编。未知编码保留为 .word，不推测其含义。"""
+"""RV32/RV64IMA 展示用反汇编。未知编码保留为 .word，不推测其含义。"""
 
 
 def signed(value, bits):
@@ -77,4 +77,6 @@ def disassemble(i, pc=0, xlen=64):
         return 'ecall'
     if i == 0x100073:
         return 'ebreak'
+    if i & 0xfe007fff == 0x12000073:
+        return f'sfence.vma x{r1}, x{r2}'
     return f'.word 0x{i:08x}'

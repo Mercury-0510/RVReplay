@@ -24,5 +24,7 @@
 #define INSN_MRET 0x30200073u
 #define INSN_SRET 0x10200073u
 #define INSN_WFI 0x10500073u
+#define INSN_SFENCE_VMA 0x12000073u
+#define SFENCE_VMA_MASK 0xfe007fffu
 
 #endif

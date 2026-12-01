@@ -25,6 +25,8 @@ add_library(sim_memory STATIC
     src/riscvsim/system/memory.c
     src/riscvsim/system/uart.c
     src/riscvsim/system/timer.c
+    src/riscvsim/system/plic.c
+    src/riscvsim/system/virtio.c
     src/riscvsim/system/loader.c
 )
 configure_sim_target(sim_memory)
@@ -37,6 +39,7 @@ add_library(riscv_core STATIC
     src/riscvsim/core/core.c
     src/riscvsim/core/fetch.c
     src/riscvsim/core/memory.c
+    src/riscvsim/core/mmu.c
     src/riscvsim/core/commit.c
     src/riscvsim/core/atomic.c
     src/riscvsim/core/decode.c
@@ -63,7 +66,7 @@ configure_sim_target(sim)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    foreach(test core devices system image)
+    foreach(test core devices system image mmu interrupts virtio)
         add_executable(test_${test} tests/test_${test}.c)
         target_link_libraries(test_${test} PRIVATE sim_machine)
         configure_sim_target(test_${test})
@@ -71,7 +74,7 @@ if(BUILD_TESTING)
     endforeach()
     add_test(NAME tools COMMAND ${Python3_EXECUTABLE}
                                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tools.py $<TARGET_FILE:sim> ${RISCV_XLEN})
-    set_tests_properties(core devices system image tools PROPERTIES TIMEOUT 60)
+    set_tests_properties(core devices system image mmu interrupts virtio tools PROPERTIES TIMEOUT 60)
 endif()
 
 find_program(CLANG_FORMAT_EXECUTABLE NAMES clang-format)

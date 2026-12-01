@@ -1,0 +1,64 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..dc341ee 100644
+--- a/Makefile
++++ b/Makefile
+@@ -57,6 +57,7 @@ OBJCOPY = $(TOOLPREFIX)objcopy
+ OBJDUMP = $(TOOLPREFIX)objdump
+ 
+ CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
++CFLAGS += -march=rv64ima_zicsr_zifencei -mabi=lp64
+ CFLAGS += -MD
+ CFLAGS += -mcmodel=medany
+ # CFLAGS += -ffreestanding -fno-common -nostdlib -mno-relax
+@@ -78,6 +79,9 @@ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
+ CFLAGS += -fno-pie -nopie
+ endif
+ 
++# Apply the same ISA/ABI to implicit .S rules (entry, trampoline, kernelvec).
++ASFLAGS = $(CFLAGS)
++
+ LDFLAGS = -z max-page-size=4096
+ 
+ $K/kernel: $(OBJS) $K/kernel.ld $U/initcode
+@@ -86,7 +90,7 @@ $K/kernel: $(OBJS) $K/kernel.ld $U/initcode
+ 	$(OBJDUMP) -t $K/kernel | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $K/kernel.sym
+ 
+ $U/initcode: $U/initcode.S
+-	$(CC) $(CFLAGS) -march=rv64g -nostdinc -I. -Ikernel -c $U/initcode.S -o $U/initcode.o
++	$(CC) $(CFLAGS) -nostdinc -I. -Ikernel -c $U/initcode.S -o $U/initcode.o
+ 	$(LD) $(LDFLAGS) -N -e start -Ttext 0 -o $U/initcode.out $U/initcode.o
+ 	$(OBJCOPY) -S -O binary $U/initcode.out $U/initcode
+ 	$(OBJDUMP) -S $U/initcode.o > $U/initcode.asm
+diff --git a/kernel/virtio.h b/kernel/virtio.h
+index 96272b4..6af44d3 100644
+--- a/kernel/virtio.h
++++ b/kernel/virtio.h
+@@ -14,7 +14,9 @@
+ #define VIRTIO_MMIO_DEVICE_ID		0x008 // device type; 1 is net, 2 is disk
+ #define VIRTIO_MMIO_VENDOR_ID		0x00c // 0x554d4551
+ #define VIRTIO_MMIO_DEVICE_FEATURES	0x010
++#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014
+ #define VIRTIO_MMIO_DRIVER_FEATURES	0x020
++#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024
+ #define VIRTIO_MMIO_QUEUE_SEL		0x030 // select queue, write-only
+ #define VIRTIO_MMIO_QUEUE_NUM_MAX	0x034 // max size of current queue, read-only
+ #define VIRTIO_MMIO_QUEUE_NUM		0x038 // size of current queue, write-only
+diff --git a/kernel/virtio_disk.c b/kernel/virtio_disk.c
+index ae6c164..bd8e0cb 100644
+--- a/kernel/virtio_disk.c
++++ b/kernel/virtio_disk.c
+@@ -84,6 +84,14 @@ virtio_disk_init(void)
+   *R(VIRTIO_MMIO_STATUS) = status;
+ 
+   // negotiate features
++  // Modern MMIO requires VIRTIO_F_VERSION_1 (bit 32).
++  *R(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 1;
++  if((*R(VIRTIO_MMIO_DEVICE_FEATURES) & 1) == 0)
++    panic("virtio disk VERSION_1 missing");
++  *R(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 1;
++  *R(VIRTIO_MMIO_DRIVER_FEATURES) = 1;
++  *R(VIRTIO_MMIO_DEVICE_FEATURES_SEL) = 0;
++  *R(VIRTIO_MMIO_DRIVER_FEATURES_SEL) = 0;
+   uint64 features = *R(VIRTIO_MMIO_DEVICE_FEATURES);
+   features &= ~(1 << VIRTIO_BLK_F_RO);
+   features &= ~(1 << VIRTIO_BLK_F_SCSI);

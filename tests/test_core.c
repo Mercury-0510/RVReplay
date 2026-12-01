@@ -68,6 +68,7 @@ static void test_sstatus_aliases(void)
     csr_store(&cpu, CSR_MSTATUS, MSTATUS_MIE | MSTATUS_SIE);
     CHECK(csr_read(&cpu, CSR_SSTATUS, &v) == 0 && v == MSTATUS_SIE);
 
+    csr_store(&cpu, CSR_MIDELEG, S_INTERRUPT_BITS);
     csr_store(&cpu, CSR_SIE, MIP_SSIP | MIP_STIP | MIP_SEIP);
     CHECK(csr_read(&cpu, CSR_SIE, &v) == 0 && v == (MIP_SSIP | MIP_STIP | MIP_SEIP));
     csr_store(&cpu, CSR_SIE, MIP_MTIP); /* S 中断使能寄存器不暴露 M 级位 */
@@ -1012,6 +1013,7 @@ static void test_csrs(void)
 
     CHECK(csr_read(&cpu, CSR_CYCLE, &v) == -1);
     cpu.csr[CSR_MCOUNTEREN] = COUNTER_CYCLE | COUNTER_INSTRET;
+    cpu.csr[CSR_SCOUNTEREN] = COUNTER_CYCLE | COUNTER_INSTRET;
     CHECK(csr_read(&cpu, CSR_CYCLE, &v) == 0);
     CHECK(csr_read(&cpu, CSR_INSTRET, &v) == 0);
     CHECK(csr_read(&cpu, CSR_TIME, &v) == -1);

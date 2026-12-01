@@ -20,15 +20,19 @@ static const char USAGE[] =
     "sim IMAGE [--trace-json FILE] [--base ADDRESS] [--ram-size BYTES]\n"
     "    [--max-cycles N] [--throttle CYCLES_PER_SEC]\n"
     "    [--stop-pc ADDRESS|SYMBOL] [--stage-trace]\n"
+    "    [--disk FILE] [--disk-readonly]\n"
     "IMAGE is a matching ELF executable or a raw little-endian RISC-V image;\n"
     "raw images load at --base, ELF images use the addresses they carry.\n"
     "SYMBOL is looked up in the ELF symbol table.\n"
-    "Image end drains the pipeline; stop-pc stops AFTER retirement.\n"
+    "Raw image end drains the pipeline; ELF execution is not bounded by its text window.\n"
+    "stop-pc stops AFTER retirement; ELF runs otherwise stop on trap or cycle limit.\n"
     "Throttle slows the simulation to CYCLES_PER_SEC for live terminal demos.\n"
+    "--disk attaches an existing raw disk image; writes persist unless --disk-readonly.\n"
+    "Ctrl-C stops cleanly and prints statistics.\n"
 #if !ENABLE_TRACE
     "This build has tracing disabled; --stage-trace and --trace-json are rejected.\n"
 #endif
-    "Exit: 0 completed, 1 trap, 2 configuration/I/O error, 3 timeout.\n";
+    "Exit: 0 completed, 1 trap, 2 configuration/I/O error, 3 timeout, 128+signal interrupted.\n";
 
 int cli_parse_number(const char *s, uint64_t *out)
 {
@@ -59,6 +63,8 @@ enum
     OPT_MAX_CYCLES,
     OPT_THROTTLE,
     OPT_STOP_PC,
+    OPT_DISK,
+    OPT_DISK_READONLY,
     OPT_STAGE_TRACE
 };
 
@@ -71,6 +77,8 @@ static const OptionSpec OPTION_SPECS[] = {
     {"--max-cycles", 1, OPT_MAX_CYCLES},
     {"--throttle", 1, OPT_THROTTLE},
     {"--stop-pc", 1, OPT_STOP_PC},
+    {"--disk", 1, OPT_DISK},
+    {"--disk-readonly", 0, OPT_DISK_READONLY},
 };
 
 static const OptionSpec *find_option(const char *name)
@@ -121,6 +129,12 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
             break;
         case OPT_STOP_PC:
             cfg->stop = value;
+            break;
+        case OPT_DISK:
+            cfg->disk = value;
+            break;
+        case OPT_DISK_READONLY:
+            cfg->disk_readonly = 1;
             break;
         case OPT_BASE:
             if (cli_parse_number(value, &parsed) || parsed > RV_MASK)
@@ -173,12 +187,29 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
         return PARSE_ERROR;
     }
 
+    if (cfg->disk_readonly && !cfg->disk)
+    {
+        fputs("--disk-readonly requires --disk\n", stderr);
+        return PARSE_ERROR;
+    }
     struct stat input_stat, output_stat;
-    if (cfg->trace && (!strcmp(cfg->image, cfg->trace) ||
+    int same_trace = cfg->trace && (!strcmp(cfg->image, cfg->trace) ||
         (!stat(cfg->image, &input_stat) && !stat(cfg->trace, &output_stat) &&
+         input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino));
+    if (cfg->trace && cfg->disk)
+        same_trace |= !strcmp(cfg->disk, cfg->trace) ||
+            (!stat(cfg->disk, &input_stat) && !stat(cfg->trace, &output_stat) &&
+             input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino);
+    if (same_trace)
+    {
+        fputs("trace output must differ from input image and disk\n", stderr);
+        return PARSE_ERROR;
+    }
+    if (cfg->disk && (!strcmp(cfg->image, cfg->disk) ||
+        (!stat(cfg->image, &input_stat) && !stat(cfg->disk, &output_stat) &&
          input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino)))
     {
-        fputs("trace output must differ from input image\n", stderr);
+        fputs("disk must differ from executable image\n", stderr);
         return PARSE_ERROR;
     }
 

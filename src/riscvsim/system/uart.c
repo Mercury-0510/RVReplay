@@ -53,28 +53,78 @@ void sim_uart_poll(SimUart *uart)
 int sim_uart_probe(uint64_t addr, unsigned width, int access)
 {
     if (access == 2 || access < 0 || access > 2) return -1;
-    if (addr == SIM_UART_DATA && (width == 1 || width == 4)) return 0;
-    return addr == SIM_UART_STATUS && width == 4 && access == 0 ? 0 : -1;
+    return addr >= SIM_UART_BASE && addr - SIM_UART_BASE < SIM_UART_SIZE && width == 1 ? 0 : -1;
+}
+
+static uint8_t receive_byte(SimUart *uart)
+{
+    if (!uart->count) return 0;
+    uint8_t value = uart->rx[uart->head];
+    uart->head = (uart->head + 1) % UART_RX_CAPACITY;
+    uart->count--;
+    return value;
+}
+
+static unsigned interrupt_id(const SimUart *uart)
+{
+    if ((uart->ier & UART_IER_RX) && uart->count)
+        return 4; /* Receive data available has priority over THRE. */
+    if ((uart->ier & UART_IER_TX) && uart->tx_pending)
+        return 2;
+    return 1;
+}
+
+int sim_uart_irq(const SimUart *uart)
+{
+    return interrupt_id(uart) != 1;
 }
 
 int sim_uart_read(SimUart *uart, uint64_t addr, uint64_t *value)
 {
-    if (addr == SIM_UART_STATUS) {
-        *value = UART_TX_READY | (uart->count ? UART_RX_READY : 0) |
-            (uart->eof ? UART_RX_EOF : 0);
-    } else if (addr == SIM_UART_DATA) {
-        *value = 0; /* 空队列读返回 0；先检查 RX_READY 区分 NUL 字符。 */
-        if (uart->count) {
-            *value = uart->rx[uart->head];
-            uart->head = (uart->head + 1) % UART_RX_CAPACITY;
-            uart->count--;
-        }
-    } else return -1;
+    switch (addr - SIM_UART_BASE) {
+    case 0: *value = uart->lcr & UART_LCR_DLAB ? uart->dll : receive_byte(uart); break;
+    case 1: *value = uart->lcr & UART_LCR_DLAB ? uart->dlm : uart->ier; break;
+    case 2:
+        *value = interrupt_id(uart) | (uart->fcr & 1u ? 0xc0u : 0);
+        if ((*value & 0x0fu) == 2)
+            uart->tx_pending = 0; /* Reading a THRE IIR acknowledges that event only. */
+        break;
+    case 3: *value = uart->lcr; break;
+    case 4: *value = uart->mcr; break;
+    case 5: *value = UART_LSR_THRE | UART_LSR_TEMT | (uart->count ? UART_LSR_DR : 0); break;
+    case 6: *value = 0; break;
+    case 7: *value = uart->scr; break;
+    default: return -1;
+    }
     return 0;
 }
 
-int sim_uart_write(SimUart *uart, uint64_t value)
+int sim_uart_write(SimUart *uart, uint64_t addr, uint64_t value)
 {
+    switch (addr - SIM_UART_BASE) {
+    case 0:
+        if (uart->lcr & UART_LCR_DLAB) { uart->dll = (uint8_t)value; return 0; }
+        uart->tx_pending = 0; /* THR acknowledges THRE; output completes synchronously. */
+        break;
+    case 1:
+        if (uart->lcr & UART_LCR_DLAB) uart->dlm = (uint8_t)value;
+        else
+        {
+            if (!(uart->ier & UART_IER_TX) && (value & UART_IER_TX))
+                uart->tx_pending = 1;
+            uart->ier = (uint8_t)value & 0x0f;
+        }
+        return 0;
+    case 2:
+        if (value & 2u) uart->head = uart->count = 0;
+        uart->fcr = (uint8_t)value & 0xc9; /* 清 FIFO 位不锁存；TX 同步完成。 */
+        return 0;
+    case 3: uart->lcr = (uint8_t)value; return 0;
+    case 4: uart->mcr = (uint8_t)value & 0x1f; return 0;
+    case 5: case 6: return 0; /* 只读状态寄存器。 */
+    case 7: uart->scr = (uint8_t)value; return 0;
+    default: return -1;
+    }
     if (uart->output && (fputc((uint8_t)value, uart->output) == EOF || fflush(uart->output))) {
         uart->failed = 1;
         return -1;

@@ -25,19 +25,21 @@ typedef struct CoreConfig
 {
     uint64_t stop_pc;
     int stop_pc_valid;
+    int unrestricted_fetch; /* System/ELF execution may fetch anywhere allowed by MMU/PMP. */
 } CoreConfig;
 
 typedef struct CoreSetup
 {
     const uint32_t *program;
-    size_t count; /* Number of 32-bit instructions in the fetch window. */
+    size_t count; /* Bounded fetch window size in words; ignored by unrestricted bus fetch. */
     uint8_t *data;
     size_t data_size;
 
     uint64_t base, entry; /* Fetch window base and reset PC. */
 
     SimBus bus;
-    int (*timer_pending)(void *);
+    uint64_t (*interrupt_pending)(void *); /* Physical MTIP/MEIP/SEIP levels. */
+    uint64_t (*read_time)(void *);
     FILE *commit_trace;
     int stage_trace;
 
@@ -79,7 +81,8 @@ typedef struct INCore
     size_t data_size;
 
     SimBus bus;
-    int (*timer_pending)(void *);
+    uint64_t (*interrupt_pending)(void *);
+    uint64_t (*read_time)(void *);
     int irq_draining;
     FILE *commit_trace;
     struct RISCVSIMCPUState *simcpu;

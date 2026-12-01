@@ -51,7 +51,7 @@
 #define COUNTER_TIME    2u
 #define COUNTER_INSTRET 4u
 
-/* mstatus 中与 S 模式相关的位；sstatus 是 mstatus 的只读子集视图。 */
+/* sstatus 读写 mstatus 中对应的 S 模式字段。 */
 #define MSTATUS_SIE (UINT64_C(1) << 1)
 #define MSTATUS_SPIE (UINT64_C(1) << 5)
 #define MSTATUS_SPP (UINT64_C(1) << 8)
@@ -59,15 +59,28 @@
 #define MSTATUS_MPIE (UINT64_C(1) << 7)
 #define MSTATUS_MPP_SHIFT 11u
 #define MSTATUS_MPP (UINT64_C(3) << MSTATUS_MPP_SHIFT)
-#define MSTATUS_MASK (MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP)
-#define SSTATUS_MASK (MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP)
+#define MSTATUS_MPRV (UINT64_C(1) << 17)
+#define MSTATUS_SUM (UINT64_C(1) << 18)
+#define MSTATUS_MXR (UINT64_C(1) << 19)
+#define MSTATUS_TVM (UINT64_C(1) << 20)
+#if RISCV_XLEN == 64
+#define MSTATUS_VM_MASK (MSTATUS_SUM | MSTATUS_MXR)
+#else
+#define MSTATUS_VM_MASK UINT64_C(0) /* RV32 has no page-based translation in this model. */
+#endif
+#define MSTATUS_MASK (MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_MIE | MSTATUS_MPIE | \
+                      MSTATUS_MPP | MSTATUS_MPRV | MSTATUS_TVM | MSTATUS_VM_MASK)
+#define SSTATUS_MASK (MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_VM_MASK)
 
 #define MIP_SSIP (UINT64_C(1) << 1)
 #define MIP_STIP (UINT64_C(1) << 5)
 #define MIP_MTIP (UINT64_C(1) << 7)
 #define MIP_SEIP (UINT64_C(1) << 9)
+#define MIP_MEIP (UINT64_C(1) << 11)
 /* 可委托给 S 模式的软件/定时/外部中断位。 */
 #define S_INTERRUPT_BITS (MIP_SSIP | MIP_STIP | MIP_SEIP)
+#define M_INTERRUPT_BITS (MIP_MTIP | MIP_MEIP)
+#define INTERRUPT_BITS (M_INTERRUPT_BITS | S_INTERRUPT_BITS)
 
 #define MTVEC_MODE_MASK UINT64_C(3)
 
@@ -105,6 +118,9 @@ enum
 int csr_permitted(uint32_t addr, uint32_t priv, int write);
 
 int csr_read(const struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t *value);
+uint64_t csr_interrupt_pending(const struct RISCVSIMCPUState *cpu);
+/* Returns architectural interrupt code, or -1 if masked/not pending. */
+int csr_next_interrupt(const struct RISCVSIMCPUState *cpu);
 
 void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value);
 
@@ -115,5 +131,7 @@ int csr_access(struct RISCVSIMCPUState *cpu, uint32_t addr, unsigned funct3,
  * 返回 1 表示允许，0 表示拒绝（S/U 模式无匹配项或权限不足）。 */
 int csr_pmp_ok(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
                unsigned need);
+int csr_pmp_ok_for_priv(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
+                        unsigned need, unsigned priv);
 
 #endif

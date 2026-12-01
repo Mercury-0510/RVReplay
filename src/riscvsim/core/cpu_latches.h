@@ -19,6 +19,7 @@ typedef struct InsnLatch
     uint64_t imm;
     uint64_t result;
     uint64_t mem_addr;
+    uint64_t mem_paddr; /* Physical address; mem_addr remains the architectural VA. */
     uint64_t mem_value;
     AtomicPhase atomic_phase;
     int m_result_ready;

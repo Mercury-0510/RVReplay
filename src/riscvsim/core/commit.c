@@ -1,6 +1,7 @@
 #include "core_internal.h"
 #include "csr.h"
 #include "cpu_state.h"
+#include "mmu.h"
 #include "../utils/trace.h"
 
 /* 判断异常/中断是否委托给 S 模式：M 模式自己处理，其余按 medeleg/mideleg 位判断。 */
@@ -25,6 +26,8 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     cpu->trap_cause = cause;
     cpu->trap_pc = pc;
     cpu->trap_value = tval;
+    if (cause & RV_SIGN)
+        trace_interrupt(core, pc);
 
     if (delegated)
     {
@@ -45,6 +48,8 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
         cpu->csr[CSR_STVAL] = tval;
         cpu->priv = PRIV_S;
         core->fetch_pc = cpu->csr[CSR_STVEC] & ~MTVEC_MODE_MASK;
+        if ((cause & RV_SIGN) && (cpu->csr[CSR_STVEC] & MTVEC_MODE_MASK) == 1)
+            core->fetch_pc = rv_word(core->fetch_pc + 4 * (cause & ~RV_SIGN));
         core->fetch_done = 0;
         return 1;
     }
@@ -64,6 +69,8 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     cpu->priv = PRIV_M;
 
     core->fetch_pc = cpu->csr[CSR_MTVEC] & ~MTVEC_MODE_MASK;
+    if ((cause & RV_SIGN) && (cpu->csr[CSR_MTVEC] & MTVEC_MODE_MASK) == 1)
+        core->fetch_pc = rv_word(core->fetch_pc + 4 * (cause & ~RV_SIGN));
     core->fetch_done = 0;
     return 1;
 }
@@ -73,7 +80,7 @@ static int enter_trap(INCore *core, InsnLatch *l)
     core->simcpu->trap_cause = (uint64_t)(l->exception - 1);
     core->simcpu->trap_pc = l->pc;
     core->simcpu->trap_value = l->tval;
-    trace_commit(core, 1);
+    trace_commit(core, 1, core->simcpu->priv);
     return in_core_enter_trap(core, (uint64_t)(l->exception - 1), l->pc, l->tval);
 }
 
@@ -83,20 +90,38 @@ int in_core_commit(INCore *core)
         return 0;
     trace_stage(core, "WB", core->commit);
     InsnLatch *l = &core->commit.latch;
+    unsigned priv = core->simcpu->priv;
+    (void)priv; /* ENABLE_TRACE=OFF removes the trace call. */
     if (l->exception)
         return enter_trap(core, l);
     unsigned op = l->insn & OPCODE_MASK;
     uint64_t target = 0;
     int redirect = 0;
 
+    /* Revalidate using committed page-table/CSR state. No speculative data D-bit writes. */
+    if (op == OPCODE_LOAD || op == OPCODE_STORE)
+    {
+        unsigned width = 1u << ((l->insn >> 12) & 3);
+        int cause = mmu_translate(core, l->mem_addr, width,
+                                   op == OPCODE_LOAD ? MMU_LOAD : MMU_STORE, 1, &l->mem_paddr);
+        if (cause)
+        {
+            l->exception = cause + 1;
+            l->tval = l->mem_addr;
+            return enter_trap(core, l);
+        }
+    }
     /* MMIO side effects occur only when the instruction retires. */
-    if (op == OPCODE_LOAD && core->bus.read) {
+    if (op == OPCODE_LOAD) {
         unsigned f3 = (l->insn >> 12) & 7, width = 1u << (f3 & 3);
-        uint64_t value;
-        if (core->bus.read(core->bus.opaque, l->mem_addr, width, &value)) {
+        uint64_t value = 0;
+        if (core->bus.read && core->bus.read(core->bus.opaque, l->mem_paddr, width, &value)) {
             l->exception = 6; l->tval = l->mem_addr;
             return enter_trap(core, l);
         }
+        if (!core->bus.read)
+            for (unsigned j = 0; j < width; ++j)
+                value |= (uint64_t)core->data[l->mem_paddr + j] << (j * 8);
         if (f3 < 3) value = rv_sext(value, width * 8);
         l->result = value;
     }
@@ -104,15 +129,10 @@ int in_core_commit(INCore *core)
     if (op == OPCODE_STORE)
     {
         unsigned width = 1u << ((l->insn >> 12) & 3);
-        uint64_t address = rv_word(l->result);
-        if (!csr_pmp_ok(core->simcpu, address, width, PMP_ACCESS_STORE)) {
-            l->exception = 8;
-            l->tval = address;
-            return enter_trap(core, l);
-        }
+        uint64_t address = l->mem_paddr;
         if (core->bus.write) {
             if (core->bus.write(core->bus.opaque, address, width, l->rs2_value)) {
-                l->exception = 8; l->tval = address;
+                l->exception = 8; l->tval = l->mem_addr;
                 return enter_trap(core, l);
             }
         } else {
@@ -135,6 +155,8 @@ int in_core_commit(INCore *core)
         cpu->csr[CSR_MSTATUS] = (status & ~(MSTATUS_MPP | MSTATUS_MPIE | MSTATUS_MIE)) |
                                 (status & MSTATUS_MPIE ? MSTATUS_MIE : 0) |
                                 MSTATUS_MPIE;
+        if (cpu->priv != PRIV_M)
+            cpu->csr[CSR_MSTATUS] &= ~MSTATUS_MPRV;
         target = cpu->csr[CSR_MEPC] & MEPC_MASK;
         redirect = 1;
     }
@@ -149,11 +171,25 @@ int in_core_commit(INCore *core)
         }
         /* S 模式陷阱返回：SIE<-SPIE，SPIE<-1，SPP<-0，模式由 SPP 决定。 */
         uint64_t status = cpu->csr[CSR_MSTATUS];
-        cpu->csr[CSR_MSTATUS] = (status & ~(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP)) |
+        cpu->csr[CSR_MSTATUS] = (status & ~(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_MPRV)) |
                                 (status & MSTATUS_SPIE ? MSTATUS_SIE : 0) |
                                 MSTATUS_SPIE;
         cpu->priv = (status & MSTATUS_SPP) ? PRIV_S : PRIV_U;
         target = cpu->csr[CSR_SEPC] & MEPC_MASK;
+        redirect = 1;
+    }
+
+    if ((l->insn & SFENCE_VMA_MASK) == INSN_SFENCE_VMA)
+    {
+        RISCVSIMCPUState *cpu = core->simcpu;
+        if (cpu->priv < PRIV_S || (cpu->priv == PRIV_S && (cpu->csr[CSR_MSTATUS] & MSTATUS_TVM)))
+        {
+            l->exception = 3;
+            l->tval = l->insn;
+            return enter_trap(core, l);
+        }
+        /* No TLB: the fence orders earlier stores and refetches all younger instructions. */
+        target = rv_word(l->pc + 4);
         redirect = 1;
     }
 
@@ -171,6 +207,13 @@ int in_core_commit(INCore *core)
                 return enter_trap(core, l);
             }
             l->result = old_value;
+            int write = f3 == CSR_F3_RW || f3 == CSR_F3_RWI || l->rs1 != 0;
+            if (write && (l->csr_addr == CSR_SATP || l->csr_addr == CSR_MSTATUS ||
+                          l->csr_addr == CSR_SSTATUS))
+            {
+                target = rv_word(l->pc + 4);
+                redirect = 1;
+            }
         }
     }
     l->result = rv_word(l->result);
@@ -179,7 +222,7 @@ int in_core_commit(INCore *core)
     core->simcpu->regs[0] = 0;
     core->stats.retired++;
     core->simcpu->instret++;
-    trace_commit(core, 0);
+    trace_commit(core, 0, priv);
     if (core->config.stop_pc_valid && l->pc == core->config.stop_pc) {
         core->halted = 1;
         return 1;

@@ -154,9 +154,9 @@ static void test_machine(void)
     puts("Machine: device time, interrupt wiring, run results and stop behavior passed");
 }
 
-static int pending(void *opaque)
+static uint64_t pending(void *opaque)
 {
-    return sim_timer_pending(&((SimMemory *)opaque)->timer);
+    return sim_timer_pending(&((SimMemory *)opaque)->timer) ? MIP_MTIP : 0;
 }
 
 static void test_interrupts(void)
@@ -178,7 +178,7 @@ static void test_interrupts(void)
     RISCVSIMCPUState cpu;
     INCore core;
     in_core_init(&core, &cpu, &(CoreSetup){.base = BASE, .entry = BASE,
-        .count = sizeof(program) / sizeof(program[0]), .bus = bus, .timer_pending = pending});
+        .count = sizeof(program) / sizeof(program[0]), .bus = bus, .interrupt_pending = pending});
     cpu.csr[CSR_MTVEC] = BASE + 8;
     cpu.csr[CSR_MIE] = MIP_MTIP;
     cpu.regs[10] = SIM_MTIMECMP;
@@ -188,9 +188,9 @@ static void test_interrupts(void)
 
     in_core_run(&core, 25);
     CHECK(cpu.regs[1] > 0 && cpu.regs[2] == 0);
-    CHECK(cpu.csr[CSR_MIP] & MIP_MTIP);
+    CHECK(csr_interrupt_pending(&cpu) & MIP_MTIP);
     csr_store(&cpu, CSR_MIP, 0);
-    CHECK(cpu.csr[CSR_MIP] & MIP_MTIP);
+    CHECK(csr_interrupt_pending(&cpu) & MIP_MTIP);
     cpu.csr[CSR_MSTATUS] = MSTATUS_MIE;
     cpu.csr[CSR_MIE] = 0;
     in_core_run(&core, 10);
@@ -213,7 +213,7 @@ static void test_interrupts(void)
     CHECK(cpu.regs[4] == (MSTATUS_MPP | MSTATUS_MPIE));
     CHECK(cpu.csr[CSR_MTVAL] == 0 && cpu.priv == PRIV_M);
     CHECK(cpu.csr[CSR_MSTATUS] & MSTATUS_MIE);
-    CHECK(!(cpu.csr[CSR_MIP] & MIP_MTIP));
+    CHECK(!(csr_interrupt_pending(&cpu) & MIP_MTIP));
     CHECK(memory.timer.mtimecmp == 1000 && cpu.regs[1] > 1);
     CHECK(core.stats.retired == cpu.instret);
     sim_memory_end(&memory);

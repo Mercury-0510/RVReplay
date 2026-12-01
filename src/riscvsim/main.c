@@ -2,8 +2,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 
 #include "cli.h"
+#include "core/csr.h"
 #include "system/machine.h"
 #include "system/loader.h"
 #include "system/memory.h"
@@ -15,6 +17,13 @@ enum
     STATUS_CONFIG = 2,
     STATUS_TIMEOUT = 3
 };
+
+static volatile sig_atomic_t stop_signal;
+
+static void request_stop(int signal_number)
+{
+    stop_signal = signal_number;
+}
 
 enum
 {
@@ -199,6 +208,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
     }
 
     sim_uart_attach(&memory->uart, 0, stdout);
+    config.unrestricted_fetch = image->is_elf;
     SimMachine machine;
     sim_machine_init(&machine, memory, &(SimMachineSetup){
         .count = image->count,
@@ -209,18 +219,46 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         .config = config,
         .throttle = cfg->throttle,
     });
-    SimMachineResult result = sim_machine_run(&machine, cfg->cycles);
+    stop_signal = 0;
+    void (*old_int)(int) = signal(SIGINT, request_stop);
+    void (*old_term)(int) = signal(SIGTERM, request_stop);
+    SimMachineResult result = SIM_MACHINE_TIMEOUT;
+    for (uint64_t remaining = cfg->cycles; remaining && !stop_signal;)
+    {
+        uint64_t limit = cfg->throttle ? 1 : 100000;
+        uint64_t batch = remaining < limit ? remaining : limit;
+        result = sim_machine_run(&machine, batch);
+        remaining -= batch;
+        if (result != SIM_MACHINE_TIMEOUT)
+            break;
+    }
+    if (old_int != SIG_ERR) signal(SIGINT, old_int);
+    if (old_term != SIG_ERR) signal(SIGTERM, old_term);
     int status = result == SIM_MACHINE_TRAP ? STATUS_TRAP
                : result == SIM_MACHINE_COMPLETE ? STATUS_DONE : STATUS_TIMEOUT;
 
     fprintf(stderr, "clock=%" PRIu64 " retired=%" PRIu64
         " status=%s reads=%" PRIu64 " writes=%" PRIu64
-        " device_reads=%" PRIu64 " device_writes=%" PRIu64 "\n",
+        " device_reads=%" PRIu64 " device_writes=%" PRIu64
+        " priv=%u satp=0x%" PRIx64
+        " disk_reads=%" PRIu64 " disk_writes=%" PRIu64 " disk_errors=%" PRIu64 "\n",
         machine.cpu.clock, machine.core.stats.retired,
-        result == SIM_MACHINE_TRAP ? "trap" : status == STATUS_DONE ? "complete" : "timeout",
-        memory->reads, memory->writes, memory->device_reads, memory->device_writes);
+        stop_signal ? "interrupted" : result == SIM_MACHINE_TRAP ? "trap" :
+        status == STATUS_DONE ? "complete" : "timeout",
+        memory->reads, memory->writes, memory->device_reads, memory->device_writes,
+        machine.cpu.priv, machine.cpu.csr[CSR_SATP],
+        memory->disk.reads, memory->disk.writes, memory->disk.errors);
 
+    if (stop_signal) status = 128 + stop_signal;
+    if (sim_virtio_close(&memory->disk) || memory->disk.failed)
+    {
+        fputs("disk backend I/O failed\n", stderr);
+        status = STATUS_CONFIG;
+    }
     if (memory->uart.failed) status = STATUS_CONFIG;
+    if (result == SIM_MACHINE_TRAP)
+        fprintf(stderr, "trap: pc=0x%" PRIx64 " cause=%" PRIu64 " tval=0x%" PRIx64 "\n",
+                machine.cpu.trap_pc, machine.cpu.trap_cause, machine.cpu.trap_value);
 
     if (out)
     {
@@ -248,6 +286,12 @@ int main(int argc, char **argv)
                               : load_raw(&cfg, &image, &memory);
     if (!status)
         status = resolve_stop(&cfg, &image, &config);
+    if (!status && cfg.disk && sim_virtio_open(&memory.disk, cfg.disk, cfg.disk_readonly))
+    {
+        fprintf(stderr, "cannot open disk: %s (need an existing regular, nonempty 512-byte image)\n",
+                cfg.disk);
+        status = STATUS_CONFIG;
+    }
     if (!status)
         status = run_program(&cfg, &image, config, &memory);
 

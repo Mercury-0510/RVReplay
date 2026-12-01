@@ -3,6 +3,7 @@
 #endif
 
 #include "machine.h"
+#include "../core/csr.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -29,22 +30,40 @@ static void throttle_wait(uint64_t cps)
 #endif
 }
 
-static int machine_timer_pending(void *opaque)
+static uint64_t machine_interrupt_pending(void *opaque)
 {
-    const SimMemory *memory = opaque;
-    return sim_timer_pending(&memory->timer);
+    SimMemory *memory = opaque;
+    sim_plic_set_level(&memory->plic, SIM_PLIC_UART_IRQ, sim_uart_irq(&memory->uart));
+    sim_plic_set_level(&memory->plic, SIM_PLIC_VIRTIO_IRQ, sim_virtio_irq(&memory->disk));
+    return (sim_timer_pending(&memory->timer) ? MIP_MTIP : 0) |
+           (sim_plic_pending(&memory->plic, 0) ? MIP_MEIP : 0) |
+           (sim_plic_pending(&memory->plic, 1) ? MIP_SEIP : 0);
+}
+
+static uint64_t machine_time(void *opaque)
+{
+    return ((const SimMemory *)opaque)->timer.mtime;
+}
+
+static void machine_dma_written(void *opaque)
+{
+    /* Conservative allowed LR/SC failure: any device write clears the reservation. */
+    ((SimMachine *)opaque)->cpu.reservation_valid = 0;
 }
 
 void sim_machine_init(SimMachine *machine, SimMemory *memory, const SimMachineSetup *setup)
 {
     machine->memory = memory;
     machine->throttle = setup->throttle;
+    memory->disk.dma_opaque = machine;
+    memory->disk.dma_written = machine_dma_written;
     in_core_init(&machine->core, &machine->cpu, &(CoreSetup){
         .count = setup->count,
         .base = setup->base,
         .entry = setup->entry,
         .bus = sim_memory_bus(memory),
-        .timer_pending = machine_timer_pending,
+        .interrupt_pending = machine_interrupt_pending,
+        .read_time = machine_time,
         .commit_trace = setup->commit_trace,
         .stage_trace = setup->stage_trace,
         .config = setup->config,
