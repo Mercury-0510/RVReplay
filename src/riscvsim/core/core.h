@@ -55,6 +55,18 @@ typedef struct CoreStats
     uint64_t retired;
 } CoreStats;
 
+#if RISCV_XLEN == 64
+#define SV39_TLB_ENTRIES 64
+
+typedef struct Sv39TlbEntry
+{
+    uint64_t vpn;
+    uint64_t satp;
+    uint64_t generation;
+    uint64_t page_and_flags; /* 4 KiB physical page with leaf PTE flags in the low bits. */
+} Sv39TlbEntry;
+#endif
+
 typedef struct INCore
 {
     CoreConfig config;
@@ -86,6 +98,10 @@ typedef struct INCore
     int irq_draining;
     FILE *commit_trace;
     struct RISCVSIMCPUState *simcpu;
+#if RISCV_XLEN == 64
+    Sv39TlbEntry itlb[SV39_TLB_ENTRIES];
+    Sv39TlbEntry dtlb[SV39_TLB_ENTRIES];
+#endif
 } INCore;
 
 void in_core_init(INCore *core, struct RISCVSIMCPUState *cpu,

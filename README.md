@@ -149,11 +149,12 @@ out/
 - [xv6 支持计划](docs/xv6-plan.md)：剩余功能、实施顺序与验收条件。
 - [RV32/RV64 构建选项](docs/xlen-build.md)：位宽选择、实现约定与镜像构建。
 - [UART 设备](docs/uart.md)：寄存器、宿主交互与程序行为。
-- [Sv39 分页](docs/sv39.md)：模块接口、页表与权限、流水线副作用处理和验证方法。
+- [Sv39 分页与访存快路径](docs/sv39.md)：页表与权限、TLB、物理 RAM 快路径和验证方法。
 - [内核中断](docs/interrupts.md)：中断路由、统一时间、PLIC、UART 中断与最小调度验收。
 - [中断缩写与术语](docs/interrupt-glossary.md)：特权模式、中断位、CSR、PLIC 和 UART 名称速查。
 - [VirtIO 块设备](docs/virtio.md)：磁盘后端、队列、DMA、错误处理与 shell 验收。
 - [xv6 启动控制台验收](docs/xv6-console.md)：固定版本、构建与启动复现。
+- [xv6 冷启动优化方案](docs/xv6-boot-optimization.md)：缩小 `PHYSTOP` 和对齐宽写的实施与验收步骤。
 - [轨迹工具](tools/README.md)：阶段日志 CSV 导出与 Spike 差分。
 
 第 6 步代码和基础 shell 验收已有记录；`usertests copyin` 长测曾超时，完整测试集尚未验证，`mkdir` 后执行 `ls` 无输出的运行反馈也仍待定位。具体结果与停止状态见 [启动验收](docs/xv6-console.md#自动验收与日志)。

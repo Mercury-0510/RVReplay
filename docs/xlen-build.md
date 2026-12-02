@@ -12,7 +12,7 @@
 | ELF 与 ABI | ELF32 / ILP32 | ELF64 / LP64 |
 | 普通移位量 | 低 5 位 | 低 6 位 |
 | 原子操作 | `.W` | `.W`、`.D` |
-| 地址转换 | Bare，`satp=0` | Bare / Sv39，ASIDLEN=0，无 TLB |
+| 地址转换 | Bare，`satp=0` | Bare / Sv39，ASIDLEN=0，分离 I-TLB 和 D-TLB |
 | RV64 专属指令 | 产生非法指令异常 | 支持 `LD/SD/LWU` 和 W 类运算 |
 
 - [core/xlen.h](../src/riscvsim/core/xlen.h) 集中定义位宽、符号位和结果掩码。整数寄存器的宿主存储统一使用 `uint64_t`，RV32 的架构结果截断为低 32 位。

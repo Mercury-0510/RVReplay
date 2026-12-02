@@ -41,6 +41,9 @@ static int physical_access_ok(const INCore *core, uint64_t pa, unsigned width,
 }
 
 #if RISCV_XLEN == 64
+#define PAGE_SHIFT 12
+#define PAGE_MASK ((UINT64_C(1) << PAGE_SHIFT) - 1)
+
 static int pte_access_ok(const INCore *core, uint64_t address, unsigned need)
 {
     /* Atomic-RAM probe excludes MMIO, including side-effecting UART reads. */
@@ -70,18 +73,19 @@ static int leaf_permission_ok(uint64_t pte, unsigned priv, uint64_t status, MmuA
     return 0;
 }
 
-static int walk_sv39(INCore *core, uint64_t va, unsigned width, unsigned priv,
-                      MmuAccess access, int update_ad, uint64_t *pa)
+static int walk_sv39(INCore *core, uint64_t va, unsigned width, unsigned priv, MmuAccess access,
+                     unsigned ad_bits, int update_ad, Sv39TlbEntry *entry, uint64_t *pa)
 {
     const RISCVSIMCPUState *cpu = core->simcpu;
     const int page_fault = access == MMU_FETCH ? 12 : access == MMU_LOAD ? 13 : 15;
     uint64_t upper = va >> 39;
     if (upper != ((va & (UINT64_C(1) << 38)) ? (UINT64_C(1) << 25) - 1 : 0))
         return page_fault;
-    uint64_t table = (cpu->csr[CSR_SATP] & SATP_PPN_MASK) << 12;
+    uint64_t satp = cpu->csr[CSR_SATP];
+    uint64_t table = (satp & SATP_PPN_MASK) << PAGE_SHIFT;
     for (int level = 2; level >= 0; --level)
     {
-        unsigned shift = 12u + 9u * (unsigned)level;
+        unsigned shift = PAGE_SHIFT + 9u * (unsigned)level;
         uint64_t address = table + ((va >> shift) & 511u) * 8;
         uint64_t pte;
         if (!pte_access_ok(core, address, PMP_R) || !core->bus.read ||
@@ -95,26 +99,56 @@ static int walk_sv39(INCore *core, uint64_t va, unsigned width, unsigned priv,
         {
             if (level == 0 || (pte & (PTE_U | PTE_A | PTE_D)))
                 return page_fault;
-            table = ppn << 12;
+            table = ppn << PAGE_SHIFT;
             continue;
         }
         uint64_t offset_mask = (UINT64_C(1) << shift) - 1;
-        if (((ppn << 12) & offset_mask) ||
+        if (((ppn << PAGE_SHIFT) & offset_mask) ||
             !leaf_permission_ok(pte, priv, cpu->csr[CSR_MSTATUS], access))
             return page_fault;
-        *pa = (ppn << 12) | (va & offset_mask);
+        *pa = (ppn << PAGE_SHIFT) | (va & offset_mask);
         if (!physical_access_ok(core, *pa, width, priv, access))
             return access_fault(access);
-        uint64_t bits = PTE_A | (access == MMU_STORE || access == MMU_AMO ? PTE_D : 0);
-        if (update_ad && (pte & bits) != bits)
+        if (update_ad && (pte & ad_bits) != ad_bits)
         {
             if (!pte_access_ok(core, address, PMP_W) || !core->bus.write ||
-                core->bus.write(core->bus.opaque, address, 8, pte | bits))
+                core->bus.write(core->bus.opaque, address, 8, pte | ad_bits))
                 return access_fault(access);
+            pte |= ad_bits;
+        }
+        if (pte & PTE_A)
+        {
+            *entry = (Sv39TlbEntry){
+                .vpn = va >> PAGE_SHIFT,
+                .satp = satp,
+                .generation = cpu->tlb_generation,
+                .page_and_flags = (*pa & ~PAGE_MASK) | (pte & PAGE_MASK),
+            };
         }
         return 0;
     }
     return page_fault;
+}
+
+static int translate_sv39(INCore *core, uint64_t va, unsigned width, unsigned priv,
+                          MmuAccess access, int update_ad, uint64_t *pa)
+{
+    const RISCVSIMCPUState *cpu = core->simcpu;
+    uint64_t vpn = va >> PAGE_SHIFT;
+    Sv39TlbEntry *tlb = access == MMU_FETCH ? core->itlb : core->dtlb;
+    Sv39TlbEntry *entry = &tlb[vpn & (SV39_TLB_ENTRIES - 1)];
+    unsigned ad_bits = PTE_A | (access == MMU_STORE || access == MMU_AMO ? PTE_D : 0);
+    uint64_t page_and_flags = entry->page_and_flags;
+    /* Walk again if A/D is missing, even for a probe. SC must check its
+     * reservation against the same translation it uses to update A/D. */
+    if ((page_and_flags & ad_bits) == ad_bits && entry->vpn == vpn &&
+        entry->satp == cpu->csr[CSR_SATP] && entry->generation == cpu->tlb_generation &&
+        leaf_permission_ok(page_and_flags, priv, cpu->csr[CSR_MSTATUS], access))
+    {
+        *pa = (page_and_flags & ~PAGE_MASK) | (va & PAGE_MASK);
+        return physical_access_ok(core, *pa, width, priv, access) ? 0 : access_fault(access);
+    }
+    return walk_sv39(core, va, width, priv, access, ad_bits, update_ad, entry, pa);
 }
 #endif
 
@@ -127,7 +161,7 @@ int mmu_translate(INCore *core, uint64_t va, unsigned width, MmuAccess access,
     unsigned priv = effective_privilege(core->simcpu, access);
 #if RISCV_XLEN == 64
     if (priv != PRIV_M && (core->simcpu->csr[CSR_SATP] >> 60) == 8)
-        return walk_sv39(core, va, width, priv, access, update_ad, pa);
+        return translate_sv39(core, va, width, priv, access, update_ad, pa);
 #else
     (void)update_ad;
 #endif

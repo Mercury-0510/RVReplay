@@ -188,7 +188,7 @@ int in_core_commit(INCore *core)
             l->tval = l->insn;
             return enter_trap(core, l);
         }
-        /* No TLB: the fence orders earlier stores and refetches all younger instructions. */
+        mmu_flush_tlb(cpu);
         target = rv_word(l->pc + 4);
         redirect = 1;
     }

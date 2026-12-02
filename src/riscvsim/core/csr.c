@@ -155,6 +155,9 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
             cpu->csr[addr] = 0;
         else if ((value >> 60) == 8)
             cpu->csr[addr] = SATP_MODE_SV39 | (value & SATP_PPN_MASK);
+        else
+            return;
+        mmu_flush_tlb(cpu);
 #else
         cpu->csr[addr] = 0; /* No Sv32 implementation. */
 #endif
@@ -180,12 +183,17 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
             uint64_t masked = 0;
             for (unsigned i = 0; i < 8; ++i)
                 masked |= (uint64_t)((value >> (i * 8)) & 0x1fu) << (i * 8);
+            if (cpu->csr[addr] != masked)
+                mmu_flush_tlb(cpu);
             cpu->csr[addr] = masked;
             return;
         }
         if (addr >= CSR_PMPADDR0 && addr <= CSR_PMPADDR15)
         {
-            cpu->csr[addr] = value & PMPADDR_MASK;
+            value &= PMPADDR_MASK;
+            if (cpu->csr[addr] != value)
+                mmu_flush_tlb(cpu);
+            cpu->csr[addr] = value;
             return;
         }
         cpu->csr[addr] = value;

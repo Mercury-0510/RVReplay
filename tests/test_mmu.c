@@ -184,6 +184,17 @@ static void test_page_sizes_and_addresses(void)
             CHECK(pa == physical + offset);
         }
         CHECK(!(read_phys(pte, 8) & (A | D)));
+        uint64_t pa;
+        CHECK(mmu_translate(&machine.core, addresses[i] + offset, 8, MMU_LOAD, 1, &pa) == 0);
+        uint64_t reads = memory.reads;
+        CHECK(mmu_translate(&machine.core, addresses[i] + offset + 8, 8, MMU_LOAD, 1, &pa) == 0);
+        CHECK(pa == physical + offset + 8 && memory.reads == reads);
+        if (levels[i])
+        {
+            CHECK(mmu_translate(&machine.core, addresses[i] + offset + 4096, 8,
+                                MMU_LOAD, 1, &pa) == 0);
+            CHECK(pa == physical + offset + 4096 && memory.reads == reads + 3u - levels[i]);
+        }
     }
     reset();
     paging(ROOT);
@@ -271,6 +282,100 @@ static void test_permissions(void)
         if (checks[i].cause)
             CHECK(!(read_phys(pte, 8) & (A | D)));
     }
+}
+
+static void test_tlb_permissions(void)
+{
+    const uint64_t va = UINT64_C(0xffffffc000040000);
+    uint64_t pa;
+    reset();
+    map_page(ROOT, va, DATA, 0, X | U | A);
+    paging(ROOT);
+    machine.cpu.priv = PRIV_U;
+    csr_store(&machine.cpu, CSR_MSTATUS, MSTATUS_MXR);
+    uint64_t reads = memory.reads;
+    CHECK(mmu_translate(&machine.core, va, 4, MMU_FETCH, 1, &pa) == 0 && pa == DATA);
+    CHECK(memory.reads == reads + 3);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+    CHECK(memory.reads == reads + 6); /* Fetch and data caches are separate. */
+    CHECK(mmu_translate(&machine.core, va + 4, 4, MMU_FETCH, 1, &pa) == 0 && pa == DATA + 4);
+    CHECK(mmu_translate(&machine.core, va + 8, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA + 8);
+    CHECK(memory.reads == reads + 6);
+    CHECK(mmu_translate(&machine.core, va & ((UINT64_C(1) << 39) - 1), 4,
+                        MMU_FETCH, 1, &pa) == 12); /* Same low VPN, noncanonical VA. */
+
+    csr_store(&machine.cpu, CSR_MSTATUS, 0);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 13);
+    machine.cpu.priv = PRIV_S;
+    csr_store(&machine.cpu, CSR_MSTATUS, MSTATUS_MXR);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 13);
+    csr_store(&machine.cpu, CSR_MSTATUS, MSTATUS_SUM | MSTATUS_MXR);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+    CHECK(mmu_translate(&machine.core, va, 4, MMU_FETCH, 1, &pa) == 12);
+
+    reset();
+    map_page(ROOT, va, DATA, 0, R | A);
+    paging(ROOT);
+    /* The first half of the 16-byte range is readable, the second is not. */
+    csr_store(&machine.cpu, CSR_PMPADDR0, (DATA + 8) >> 2);
+    csr_store(&machine.cpu, CSR_PMPADDR0 + 1, (BASE + RAM_SIZE) >> 2);
+    csr_store(&machine.cpu, CSR_PMPCFG0, UINT64_C(0x080f));
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+    reads = memory.reads;
+    CHECK(mmu_translate(&machine.core, va + 8, 8, MMU_LOAD, 1, &pa) == 5);
+    CHECK(memory.reads == reads); /* PMP still checks the PA on a hit. */
+
+    /* Revoke page-table access while leaving the cached destination allowed. */
+    csr_store(&machine.cpu, CSR_PMPCFG0, UINT64_C(0x0f0f));
+    csr_store(&machine.cpu, CSR_PMPADDR0, DATA >> 2);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0);
+    csr_store(&machine.cpu, CSR_PMPCFG0, UINT64_C(0x0f08));
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 5);
+    csr_store(&machine.cpu, CSR_PMPADDR0, ROOT >> 2);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0);
+    csr_store(&machine.cpu, CSR_PMPADDR0, DATA >> 2);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 5);
+}
+
+static void test_tlb_invalidation(void)
+{
+    const uint64_t va = UINT64_C(0x40000000);
+    uint64_t pa;
+    reset();
+    uint64_t pte = map_page(ROOT, va, DATA, 0, R | X | A);
+    map_page(ROOT, va + 4096, CODE, 0, X | A);
+    paging(ROOT);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+    CHECK(mmu_translate(&machine.core, va, 4, MMU_FETCH, 1, &pa) == 0 && pa == DATA);
+    write_phys(pte, 8, pte_value(DATA + 4096, R | X | A));
+    write_phys(CODE, 4, INSN_SFENCE_VMA | (1u << 15) | (2u << 20));
+    run_at(va + 4096, 1);
+    CHECK(sim_machine_run(&machine, 100) == SIM_MACHINE_COMPLETE);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA + 4096);
+    CHECK(mmu_translate(&machine.core, va, 4, MMU_FETCH, 1, &pa) == 0 && pa == DATA + 4096);
+
+    write_phys(pte, 8, pte_value(DATA, R | X | A));
+    paging(ROOT); /* A valid satp write also invalidates a same-root translation. */
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+}
+
+static void test_tlb_ad_update(void)
+{
+    const uint64_t va = UINT64_C(0x40000);
+    uint64_t pa;
+    reset();
+    uint64_t pte = map_page(ROOT, va, DATA, 0, R | W | A);
+    paging(ROOT);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_LOAD, 1, &pa) == 0 && pa == DATA);
+    uint64_t new_pte = pte_value(DATA + 4096, R | W | A);
+    write_phys(pte, 8, new_pte);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_STORE, 0, &pa) == 0 && pa == DATA + 4096);
+    CHECK(read_phys(pte, 8) == new_pte);
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_STORE, 1, &pa) == 0 && pa == DATA + 4096);
+    CHECK(read_phys(pte, 8) == (new_pte | D));
+    uint64_t reads = memory.reads;
+    CHECK(mmu_translate(&machine.core, va, 8, MMU_STORE, 1, &pa) == 0 && pa == DATA + 4096);
+    CHECK(memory.reads == reads);
 }
 
 static void test_ad_and_physical_faults(void)
@@ -560,6 +665,9 @@ int main(void)
     test_page_sizes_and_addresses();
     test_pte_validation();
     test_permissions();
+    test_tlb_permissions();
+    test_tlb_invalidation();
+    test_tlb_ad_update();
     test_ad_and_physical_faults();
     test_mprv();
     test_pte_write_failure();

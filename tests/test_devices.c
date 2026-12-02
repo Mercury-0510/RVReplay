@@ -60,6 +60,19 @@ static void test_memory(void)
     CHECK(bus.probe(bus.opaque, memory.base, 8, 3) == 0);
     CHECK(bus.read(bus.opaque, memory.base + 4, 8, &value) != 0);
     CHECK(bus.read(bus.opaque, UINT64_MAX - 3, 8, &value) != 0);
+    const uint64_t pattern = UINT64_C(0xfedcba9876543210);
+    for (unsigned width = 1; width <= 8; width *= 2)
+    {
+        uint64_t address = memory.base + memory.size - width;
+        CHECK(bus.probe(bus.opaque, address, width, 3) == 0);
+        CHECK(bus.write(bus.opaque, address, width, pattern) == 0);
+        for (unsigned i = 0; i < width; ++i)
+            CHECK(memory.ram[memory.size - width + i] == (uint8_t)(pattern >> (i * 8)));
+        CHECK(bus.read(bus.opaque, address, width, &value) == 0);
+        CHECK(value == (pattern & (UINT64_MAX >> (64 - width * 8))));
+    }
+    CHECK(memory.reads == 5 && memory.writes == 5);
+    CHECK(!memory.device_reads && !memory.device_writes);
     sim_memory_end(&memory);
     puts("RAM/MMIO: address boundaries, permissions and side effects passed");
 }

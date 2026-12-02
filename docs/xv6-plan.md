@@ -41,7 +41,7 @@
 
 - 固定官方提交 `5a1a4d45a44cfba61c0343a2d99c73c3c1790457`，单核 RV64/LP64；[构建补丁](../programs/xv6/rv64ima.patch)将内核、汇编和用户程序统一为 `rv64ima_zicsr_zifencei`，避免压缩和浮点指令。
 - 固定版本使用已接通的 `mtimecmp → MTIP → timervec → SSIP`。升级到使用 Sstc/`stimecmp` 的新版本需要另行实现相关 CSR 与中断路径。
-- 阶段 4 首版不实现 TLB，每次访存直接遍历页表；需要的指令扩展以固定版本的实际使用情况为准。
+- 阶段 4 首版直接遍历页表，当前实现已接入 [Sv39 TLB 和 RAM 快路径](sv39.md#tlb-与-ram-访问快路径)。客体侧另有 [xv6 冷启动优化方案](xv6-boot-optimization.md)。
 
 参考固定版本的 [xv6 启动代码](https://github.com/mit-pdos/xv6-riscv/blob/5a1a4d45a44cfba61c0343a2d99c73c3c1790457/kernel/start.c)和[构建与磁盘配置](https://github.com/mit-pdos/xv6-riscv/blob/5a1a4d45a44cfba61c0343a2d99c73c3c1790457/Makefile)。
 
