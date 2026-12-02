@@ -155,6 +155,7 @@ out/
 - [VirtIO 块设备](docs/virtio.md)：磁盘后端、队列、DMA、错误处理与 shell 验收。
 - [xv6 启动控制台验收](docs/xv6-console.md)：固定版本、构建与启动复现。
 - [xv6 冷启动优化方案](docs/xv6-boot-optimization.md)：缩小 `PHYSTOP` 和对齐宽写的实施与验收步骤。
+- [xv6 指令清单](docs/xv6-commands.md)：常用 shell 命令、用法和测试程序。
 - [轨迹工具](tools/README.md)：阶段日志 CSV 导出与 Spike 差分。
 
 第 6 步代码和基础 shell 验收已有记录；`usertests copyin` 长测曾超时，完整测试集尚未验证，`mkdir` 后执行 `ls` 无输出的运行反馈也仍待定位。具体结果与停止状态见 [启动验收](docs/xv6-console.md#自动验收与日志)。
