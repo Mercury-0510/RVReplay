@@ -1,4 +1,71 @@
-"""RV32/RV64IMA 展示用反汇编。未知编码保留为 .word，不推测其含义。"""
+#!/usr/bin/env python3
+"""反汇编 RV32IMA/RV64IMA ELF 或小端裸镜像。"""
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import sys
+
+
+def load_instructions():
+    # A JSON table inside a classic script can also load from file:// in the viewer.
+    source = Path(__file__).with_name('riscv_disasm.js').read_text(encoding='utf-8')
+    table, _ = json.JSONDecoder().raw_decode(source.split('const instructionTable = ', 1)[1])
+    by_opcode = {}
+    for name, mask, match, operands, width in table:
+        match = int(match, 16)
+        by_opcode.setdefault(match & 0x7f, []).append((name, int(mask, 16), match, operands, width))
+    return by_opcode
+
+
+INSTRUCTIONS = load_instructions()
+DEFAULT_BASE = 0x80000000
+
+
+def read_program(path, xlen, base):
+    """按地址返回 ELF 可执行段或裸镜像中的指令字。"""
+    data = memoryview(path.read_bytes())
+    if data[:4] == b'\x7fELF':
+        ranges = executable_ranges(data, xlen)
+    else:
+        if len(data) % 4 or base % 4 or base + len(data) > 1 << xlen:
+            raise ValueError(f'{path}: 裸镜像的指令范围无效')
+        ranges = [(base, 0, len(data))]
+    if not any(size >= 4 for _, _, size in ranges):
+        raise ValueError(f'{path}: 镜像没有可反汇编的指令')
+    for address, offset, size in ranges:
+        # The simulator fetches aligned 32-bit instructions.
+        skip = (-address) % 4
+        length = max(0, (size - skip) // 4) * 4
+        for index, (word,) in enumerate(struct.iter_unpack('<I', data[offset + skip:offset + skip + length])):
+            yield address + skip + 4 * index, word
+
+
+def executable_ranges(data, xlen):
+    wide = xlen == 64
+    header = struct.Struct('<16sHHIQQQIHHHHHH' if wide else '<16sHHIIIIIHHHHHH')
+    segment = struct.Struct('<IIQQQQQQ' if wide else '<8I')
+    if len(data) < header.size or data[4] != (2 if wide else 1) or data[5] != 1:
+        raise ValueError('ELF 头无效，或位宽与轨迹不匹配')
+    _, kind, machine, _, _, phoff, _, _, _, phentsize, phnum, *_ = header.unpack_from(data)
+    if kind != 2 or machine != 243:
+        raise ValueError('需要 RISC-V ELF 可执行镜像')
+    if phentsize != segment.size or phoff + phentsize * phnum > len(data):
+        raise ValueError('ELF 程序头表无效')
+    ranges = []
+    for index in range(phnum):
+        fields = segment.unpack_from(data, phoff + index * phentsize)
+        if wide:
+            kind, flags, offset, address, _, size, _, _ = fields
+        else:
+            kind, offset, address, _, size, _, flags, _ = fields
+        if kind != 1 or not flags & 1 or size == 0:
+            continue
+        if offset + size > len(data) or address + size > 1 << xlen:
+            raise ValueError('ELF 可执行段超出文件或地址范围')
+        ranges.append((address, offset, size))
+    return ranges
 
 
 def signed(value, bits):
@@ -6,77 +73,76 @@ def signed(value, bits):
     return (value ^ sign) - sign
 
 
-def disassemble(i, pc=0, xlen=64):
-    if xlen not in (32,64):
-        raise ValueError("xlen must be 32 or 64")
-    op, f3, f7 = i & 127, (i >> 12) & 7, i >> 25
-    rd, r1, r2 = (i >> 7) & 31, (i >> 15) & 31, (i >> 20) & 31
-    imm = signed(i >> 20, 12)
+def operand_values(word, pc, xlen):
     def target(offset, bits):
         return f'0x{(pc + signed(offset, bits)) & ((1 << xlen) - 1):016x}'
-    if op in (0x37, 0x17):
-        return f'{"lui" if op == 0x37 else "auipc"} x{rd}, 0x{i >> 12:x}'
-    if op == 0x6f:
-        off = (i >> 31) << 20 | ((i >> 12) & 255) << 12 | ((i >> 20) & 1) << 11 | ((i >> 21) & 1023) << 1
-        return f'jal x{rd}, {target(off, 21)}'
-    if op == 0x67 and f3 == 0:
-        return f'jalr x{rd}, {imm}(x{r1})'
-    if op == 0x63:
-        name = {0:'beq', 1:'bne', 4:'blt', 5:'bge', 6:'bltu', 7:'bgeu'}.get(f3)
-        off = (i >> 31) << 12 | ((i >> 7) & 1) << 11 | ((i >> 25) & 63) << 5 | ((i >> 8) & 15) << 1
-        if name:
-            return f'{name} x{r1}, x{r2}, {target(off, 13)}'
-    if op == 3:
-        name = {0:'lb', 1:'lh', 2:'lw', 3:'ld', 4:'lbu', 5:'lhu', 6:'lwu'}.get(f3)
-        if name and (xlen == 64 or f3 not in (3,6)):
-            return f'{name} x{rd}, {imm}(x{r1})'
-    if op == 0x23 and f3 <= (3 if xlen==64 else 2):
-        off = signed((i >> 25) << 5 | ((i >> 7) & 31), 12)
-        return f'{("sb", "sh", "sw", "sd")[f3]} x{r2}, {off}(x{r1})'
-    if op == 0x13 or (xlen==64 and op == 0x1b):
-        word = op == 0x1b
-        suffix = "w" if word else ""
-        shift = (i >> 20) & (31 if word else xlen - 1)
-        top = f7 if word or xlen==32 else f7 >> 1
-        name = {0:'addi', 2:'slti', 3:'sltiu', 4:'xori', 6:'ori', 7:'andi'}.get(f3)
-        if name and (not word or f3 == 0):
-            return f'{name}{suffix} x{rd}, x{r1}, {imm}'
-        if f3 == 1 and top == 0:
-            return f'slli{suffix} x{rd}, x{r1}, {shift}'
-        if f3 == 5 and top in (0, 32 if word or xlen==32 else 16):
-            return f'{"srai" if top else "srli"}{suffix} x{rd}, x{r1}, {shift}'
-    if op == 0x33 or (xlen==64 and op == 0x3b):
-        word = op == 0x3b
-        name = None
-        if f7 == 0:
-            name = ('add', 'sll', 'slt', 'sltu', 'xor', 'srl', 'or', 'and')[f3]
-        elif f7 == 1:
-            name = ('mul', 'mulh', 'mulhsu', 'mulhu', 'div', 'divu', 'rem', 'remu')[f3]
-        elif f7 == 32:
-            name = {0:'sub', 5:'sra'}.get(f3)
-        if name and (not word or (f7 == 1 and f3 in (0,4,5,6,7)) or (f7 != 1 and f3 in (0,1,5))):
-            return f'{name}{"w" if word else ""} x{rd}, x{r1}, x{r2}'
-    if op == 0x2f and (f3 == 2 or (xlen==64 and f3 == 3)):
-        f5 = i >> 27
-        name = {0:'amoadd', 1:'amoswap', 2:'lr', 3:'sc', 4:'amoxor', 8:'amoor',
-                12:'amoand', 16:'amomin', 20:'amomax', 24:'amominu', 28:'amomaxu'}.get(f5)
-        if name and (f5 != 2 or r2 == 0):
-            suffix = ('', '.rl', '.aq', '.aqrl')[(i >> 25) & 3]
-            operands = f'x{rd}, (x{r1})' if f5 == 2 else f'x{rd}, x{r2}, (x{r1})'
-            return f'{name}.{"w" if f3 == 2 else "d"}{suffix} {operands}'
-    if op == 15 and f3 == 0 and rd == r1 == 0:
-        if i == 0x8330000f:
-            return 'fence.tso'
-        if i == 0x0100000f:
-            return 'pause'
-        if i >> 28 == 0:
-            def mask(v):
-                return ''.join(c for bit, c in ((8,'i'), (4,'o'), (2,'r'), (1,'w')) if v & bit) or '0'
-            return f'fence {mask((i >> 24) & 15)}, {mask((i >> 20) & 15)}'
-    if i == 0x73:
-        return 'ecall'
-    if i == 0x100073:
-        return 'ebreak'
-    if i & 0xfe007fff == 0x12000073:
-        return f'sfence.vma x{r1}, x{r2}'
-    return f'.word 0x{i:08x}'
+
+    def fence_mask(value):
+        return ''.join(letter for bit, letter in ((8, 'i'), (4, 'o'), (2, 'r'), (1, 'w'))
+                       if value & bit) or '0'
+
+    source = (word >> 15) & 31
+    branch = ((word >> 31) << 12 | ((word >> 7) & 1) << 11 |
+              ((word >> 25) & 63) << 5 | ((word >> 8) & 15) << 1)
+    jump = ((word >> 31) << 20 | ((word >> 12) & 255) << 12 |
+            ((word >> 20) & 1) << 11 | ((word >> 21) & 1023) << 1)
+    return {
+        'rd': f'x{(word >> 7) & 31}',
+        'rs1': f'x{source}',
+        'rs2': f'x{(word >> 20) & 31}',
+        'imm': signed(word >> 20, 12),
+        'upper': f'0x{word >> 12:x}',
+        'store': signed((word >> 25) << 5 | ((word >> 7) & 31), 12),
+        'branch': target(branch, 13),
+        'jump': target(jump, 21),
+        'shift': (word >> 20) & (xlen - 1),
+        'shiftw': (word >> 20) & 31,
+        'aqrl': ('', '.rl', '.aq', '.aqrl')[(word >> 25) & 3],
+        'predecessor': fence_mask((word >> 24) & 15),
+        'successor': fence_mask((word >> 20) & 15),
+        'csr': f'0x{word >> 20:03x}',
+        'zimm': source,
+    }
+
+
+def disassemble(word, pc=0, xlen=64):
+    if xlen not in (32, 64):
+        raise ValueError('xlen must be 32 or 64')
+    for name, mask, match, operands, width in INSTRUCTIONS.get(word & 0x7f, ()):
+        if (width == 0 or width == xlen) and word & mask == match:
+            if not operands:
+                return name
+            fields = operand_values(word, pc, xlen)
+            return name.format_map(fields) + ' ' + operands.format_map(fields)
+    return f'.word 0x{word:08x}'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path, help='ELF 或裸镜像路径')
+    parser.add_argument('--xlen', type=int, choices=(32, 64), help='裸镜像位宽，默认 64')
+    parser.add_argument('--base', type=lambda value: int(value, 0), help='裸镜像地址，默认 0x80000000')
+    args = parser.parse_args()
+    try:
+        with args.image.open('rb') as stream:
+            ident = stream.read(5)
+        xlen = args.xlen or 64
+        if ident.startswith(b'\x7fELF'):
+            if len(ident) != 5 or ident[4] not in (1, 2):
+                raise ValueError('ELF 类别无效')
+            if args.base is not None:
+                raise ValueError('--base 用于裸镜像')
+            xlen = args.xlen or (32 if ident[4] == 1 else 64)
+        base = args.base if args.base is not None else DEFAULT_BASE
+        if base < 0:
+            raise ValueError('装载地址必须为非负数')
+        for pc, word in read_program(args.image, xlen, base):
+            print(f'0x{pc:0{xlen // 4}x}  {word:08x}  {disassemble(word, pc, xlen)}')
+        return 0
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

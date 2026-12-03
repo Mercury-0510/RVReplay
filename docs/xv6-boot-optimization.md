@@ -1,6 +1,20 @@
 # xv6 冷启动优化方案
 
-本文记录两项待实施的客体内核改动。基线采用[固定 xv6 版本](xv6-console.md#固定目标)和 128 MiB 配置。`main()` 在开启分页前调用 `kinit()`，`freerange()` 将 `end` 到 `PHYSTOP` 的每个空闲页交给 `kfree()`，原始 `memset` 每次写一个字节。这两项方案分别减少待填充的页数和填充每页所需的指令数。
+## 已合入的启动优化
+
+原始 `freerange()` 通过 `kfree()` 给每个空闲页填入调试值 `0x01`。当前 [RV64IMA 补丁](../programs/xv6/rv64ima.patch) 让启动路径仅登记空闲链表，运行期 `kfree()` 保留填充。预编译内核采用此补丁。
+
+实测采用 [固定 xv6 版本](xv6-console.md#固定目标)、128 MiB RAM 和 RV64 Release 模拟器，关闭轨迹。各次测试使用同源磁盘副本。
+
+| 指标 | 原始分配器 | 启动时只登记空闲页 |
+| --- | ---: | ---: |
+| 到 `kvminit` 的模拟周期 | 954,047,985 | 14,802,965 |
+| 到 `kvminit` 的墙钟时间 | 67.5 秒 | 1.1 秒 |
+| 到首个 `$` 的墙钟时间 | 70.4 秒 | 3.8 秒 |
+
+新内核通过了 `echo`、`ls`、管道和磁盘文件写入读回。
+
+以下两项是保留原始整页填充时的备选对照。用新的完整补丁复现实验时，应用补丁需排除 `kernel/kalloc.c`。
 
 ## 方案一　将开发镜像的 PHYSTOP 缩到 32 MiB
 
@@ -8,7 +22,7 @@
 
    ```bash
    git -C out/xv6 worktree add --detach "$PWD/out/xv6-small" 5a1a4d45a44cfba61c0343a2d99c73c3c1790457
-   git -C out/xv6-small apply "$PWD/programs/xv6/rv64ima.patch"
+   git -C out/xv6-small apply --exclude='kernel/kalloc.c' "$PWD/programs/xv6/rv64ima.patch"
    ```
 
 2. 在 `out/xv6-small/kernel/memlayout.h` 将 `PHYSTOP` 改为 `(KERNBASE + 32 * 1024 * 1024)`，即 `0x82000000`。空闲页范围和内核 RAM 直接映射均已引用 `PHYSTOP`。确认 ELF 中的 `end`、`etext` 均落在新边界内，再重建内核。
@@ -18,7 +32,7 @@
    riscv64-unknown-elf-nm -n out/xv6-small/kernel/kernel | grep -E ' (end|etext)$'
    ```
 
-3. 从同一个基准 `fs.img` 创建磁盘副本。用 `--ram-size 33554432` 启动模拟器。做 QEMU 对照时使用 `-m 32M`，其余参数沿用[控制台验收](xv6-console.md#构建与-qemu-对照)。现有 `xv6_smoke.py` 固定传入 128 MiB，验证 32 MiB 整机配置时使用下面的命令。
+3. 从同一个基准 `fs.img` 创建磁盘副本。用 `--ram-size 33554432` 启动模拟器。做 QEMU 对照时使用 `-m 32M`，其余参数沿用 [控制台验收](xv6-console.md#构建与-qemu-对照)。
 
    ```bash
    mkdir -p out/xv6-small-run

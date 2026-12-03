@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from trace_codec import read_frames
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = re.compile(r'^core\s+(\d+):\s+([0-3])\s+(0x[0-9a-fA-F]+)\s+\((0x[0-9a-fA-F]+)\)(.*)$')
@@ -255,6 +256,11 @@ def read_spike(path, stop, xlen=64):
     return events[:hits[0] + 1]
 
 
+def read_events(path):
+    """Read architectural events in cycle order from an RVT trace."""
+    return [event for frame in read_frames(path) for event in frame['events']]
+
+
 def canonical(e):
     if e.get('type') not in ('commit', 'trap', 'interrupt'):
         raise ValueError('unknown event type')
@@ -310,18 +316,18 @@ def run_case(sim, spike, elf, out):
         raise ValueError(f'{elf} lacks {", ".join(missing)}; run `make -C programs/testcode`')
     stop = symbols['test_done']
     out.mkdir(parents=True, exist_ok=True)
-    dut_file, raw = out / 'dut.jsonl', out / 'spike-commit.log'
+    dut_file, raw = out / 'dut.rvt', out / 'spike-commit.log'
     console = out / 'spike-console.log'
     for stale in (dut_file, raw, console):  # 残留产物会让失败的下一次运行被误读
         stale.unlink(missing_ok=True)
 
-    # 模拟器直接装载 ELF，按符号名停机，并输出架构状态的提交轨迹。
+    # 模拟器按符号停机，差分从逐拍轨迹提取架构事件。
     # stderr 收下来是为了失败时能报出原因；模拟器的 clock/retired 汇总行也在
     # stderr 上，所以成功时同样转发出去。
-    proc = run([sim, elf, '--trace-json', dut_file, '--stop-pc', 'test_done'],
+    proc = run([sim, elf, '--trace', dut_file, '--stop-pc', 'test_done'],
                stderr=subprocess.PIPE)
     sys.stderr.write(proc.stderr.decode(errors='replace'))
-    dut = [json.loads(line) for line in dut_file.read_text().splitlines()]
+    dut = read_events(dut_file)
 
     # 不限制指令数：程序写完 tohost 后 Spike 自己退出，退出码 0 即成功信号。
     # 复位 ROM 用了 csrr a0, mhartid，所以 ISA 串必须带 Zicsr。
@@ -341,7 +347,7 @@ def run_case(sim, spike, elf, out):
                          f'handshake); console tail:\n{output[-600:]}')
 
     reference = read_spike(raw, stop, xlen)
-    (out / 'reference-commit.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in reference))
+    (out / 'reference-commit.json').write_text(json.dumps(reference, separators=(',', ':')) + '\n')
     compare(reference, dut)
     # 负向检查用同一个比较器：翻掉第一条真正写寄存器的提交，必须被检出。
     wrong = [dict(e) for e in dut]

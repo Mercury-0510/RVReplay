@@ -8,9 +8,11 @@
 #include <stdio.h>
 
 struct RISCVSIMCPUState;
+struct TraceWriter;
 
 /* Physical bus: probe has no side effects. access: read=0, write=1, fetch=2, atomic RAM=3. */
-typedef struct SimBus {
+typedef struct SimBus
+{
     void *opaque;
     int (*probe)(void *, uint64_t, unsigned, int);
     int (*read)(void *, uint64_t, unsigned, uint64_t *);
@@ -18,8 +20,8 @@ typedef struct SimBus {
 } SimBus;
 
 /* Blocking EX latency in simulated cycles. */
-#define M_EX_MUL_CYCLES 3
-#define M_EX_DIV_CYCLES 32
+#define M_EX_MUL_CYCLES 1
+#define M_EX_DIV_CYCLES 1
 
 typedef struct CoreConfig
 {
@@ -40,8 +42,7 @@ typedef struct CoreSetup
     SimBus bus;
     uint64_t (*interrupt_pending)(void *); /* Physical MTIP/MEIP/SEIP levels. */
     uint64_t (*read_time)(void *);
-    FILE *commit_trace;
-    int stage_trace;
+    struct TraceWriter *trace;
 
     CoreConfig config;
 } CoreSetup;
@@ -85,7 +86,7 @@ typedef struct INCore
     size_t fetch_index;
     uint64_t program_base;
     uint64_t fetch_pc;
-    int fetch_done, stalled, redirected, halted, trace;
+    int fetch_done, stalled, redirected, halted;
     int memory_stalled;
     int execute_stalled;
 
@@ -96,7 +97,7 @@ typedef struct INCore
     uint64_t (*interrupt_pending)(void *);
     uint64_t (*read_time)(void *);
     int irq_draining;
-    FILE *commit_trace;
+    struct TraceWriter *trace;
     struct RISCVSIMCPUState *simcpu;
 #if RISCV_XLEN == 64
     Sv39TlbEntry itlb[SV39_TLB_ENTRIES];
@@ -104,8 +105,7 @@ typedef struct INCore
 #endif
 } INCore;
 
-void in_core_init(INCore *core, struct RISCVSIMCPUState *cpu,
-                  const CoreSetup *setup);
+void in_core_init(INCore *core, struct RISCVSIMCPUState *cpu, const CoreSetup *setup);
 
 int in_core_finished(const INCore *core);
 

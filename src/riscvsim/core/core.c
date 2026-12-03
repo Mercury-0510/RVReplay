@@ -19,8 +19,7 @@ void in_core_init(INCore *core, RISCVSIMCPUState *cpu, const CoreSetup *setup)
     core->bus = setup->bus;
     core->interrupt_pending = setup->interrupt_pending;
     core->read_time = setup->read_time;
-    core->commit_trace = setup->commit_trace;
-    core->trace = setup->stage_trace;
+    core->trace = setup->trace;
     core->config = setup->config;
     core->fetch_done = !core->config.unrestricted_fetch && setup->count == 0;
 }
@@ -51,6 +50,10 @@ void in_core_run(INCore *core, uint64_t cycles)
 
 int in_core_run_5_stage(INCore *core)
 {
+#if ENABLE_TRACE
+    const uint64_t fetch_pc = core->fetch_pc;
+    const unsigned priv = core->simcpu->priv;
+#endif
     core->next_decode = core->next_execute = (CPUStage){0};
     core->next_memory = core->next_commit = (CPUStage){0};
     core->stalled = core->redirected = 0;
@@ -71,8 +74,12 @@ int in_core_run_5_stage(INCore *core)
     core->irq_draining = interrupt >= 0;
     /* drain 保证 MEM 中的原子操作先完成；空流水线的 fetch_pc 即恢复 PC。
      * 本拍同步异常或 MRET 重定向优先，下一拍再判断中断。 */
-    if (!redirected && core->irq_draining && !core->memory.has_data &&
-        !core->execute.has_data && !core->decode.has_data)
+    const int take_interrupt = !redirected && core->irq_draining && !core->memory.has_data &&
+                               !core->execute.has_data && !core->decode.has_data;
+#if ENABLE_TRACE
+    const unsigned irq_priv = cpu->priv;
+#endif
+    if (take_interrupt)
     {
         redirected = in_core_enter_trap(core, (RV_SIGN | (unsigned)interrupt), core->fetch_pc, 0);
         core->irq_draining = 0;
@@ -94,13 +101,16 @@ int in_core_run_5_stage(INCore *core)
                 core->next_decode = core->decode; /* EX 保持自己，ID/IF 等待。 */
             else if (!core->next_memory.latch.exception && !core->redirected)
             {
-                trace_stage(core, "ID", core->decode);
                 in_core_decode(core);
                 if (!core->next_execute.latch.exception && !core->stalled)
                     in_core_fetch(core);
             }
         }
     }
+#if ENABLE_TRACE
+    if (core->trace)
+        trace_cycle(core, fetch_pc, priv, redirected, take_interrupt ? interrupt : -1, irq_priv);
+#endif
     /* 时钟上升边沿更新寄存器latch */
     core->decode = core->next_decode;
     core->execute = core->next_execute;

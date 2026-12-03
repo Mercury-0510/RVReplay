@@ -62,3 +62,58 @@ index ae6c164..bd8e0cb 100644
    uint64 features = *R(VIRTIO_MMIO_DEVICE_FEATURES);
    features &= ~(1 << VIRTIO_BLK_F_RO);
    features &= ~(1 << VIRTIO_BLK_F_SCSI);
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index 0699e7e..29a4513 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -10,6 +10,7 @@
+ #include "defs.h"
+ 
+ void freerange(void *pa_start, void *pa_end);
++static void freepage(void *pa, int poison);
+ 
+ extern char end[]; // first address after kernel.
+                    // defined by kernel.ld.
+@@ -36,15 +37,11 @@ freerange(void *pa_start, void *pa_end)
+   char *p;
+   p = (char*)PGROUNDUP((uint64)pa_start);
+   for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+-    kfree(p);
++    freepage(p, 0);  // Boot pages only need the free-list link.
+ }
+ 
+-// Free the page of physical memory pointed at by pa,
+-// which normally should have been returned by a
+-// call to kalloc().  (The exception is when
+-// initializing the allocator; see kinit above.)
+-void
+-kfree(void *pa)
++static void
++freepage(void *pa, int poison)
+ {
+   struct run *r;
+ 
+@@ -52,7 +49,8 @@ kfree(void *pa)
+     panic("kfree");
+ 
+   // Fill with junk to catch dangling refs.
+-  memset(pa, 1, PGSIZE);
++  if(poison)
++    memset(pa, 1, PGSIZE);
+ 
+   r = (struct run*)pa;
+ 
+@@ -62,6 +60,13 @@ kfree(void *pa)
+   release(&kmem.lock);
+ }
+ 
++// Free a physical page returned by kalloc().
++void
++kfree(void *pa)
++{
++  freepage(pa, 1);
++}
++
+ // Allocate one 4096-byte page of physical memory.
+ // Returns a pointer that the kernel can use.
+ // Returns 0 if the memory cannot be allocated.

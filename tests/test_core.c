@@ -376,7 +376,9 @@ static void test_m(void)
     setup(p,6); run();
     CHECK(!cpu.trapped && core.stats.retired == 6);
     CHECK(cpu.regs[3] == 84 && cpu.regs[1] == 21 && ram[0] == 21);
-    CHECK(core.stats.stalls == 8 && core.stats.execute_stalls == 33 && cpu.clock == 51);
+    const unsigned execute_stalls = M_EX_MUL_CYCLES + M_EX_DIV_CYCLES - 2;
+    CHECK(core.stats.stalls == 8 && core.stats.execute_stalls == execute_stalls);
+    CHECK(cpu.clock == 18 + execute_stalls);
     for (unsigned f = 0; f < 8; ++f) {
         uint32_t z[] = {reg(f,1) & ~(31u << 7), imm(0x13,3,0,0,9)};
         setup(z,2); cpu.regs[1] = 0x80000000u; cpu.regs[2] = 0; run();
@@ -473,8 +475,6 @@ static void test_faults(void)
 }
 static void test_m_timing(void)
 {
-
-    CHECK(M_EX_MUL_CYCLES == 3 && M_EX_DIV_CYCLES == 32);
     const unsigned latencies[] = {M_EX_MUL_CYCLES, M_EX_DIV_CYCLES};
     for (unsigned kind = 0; kind < 2; ++kind)
     {
@@ -518,7 +518,9 @@ static void test_m_timing(void)
         CHECK(core.stats.retired == 1);
     }
     run();
-    CHECK(cpu.clock == 44 && core.stats.retired == 5 && core.stats.execute_stalls == 33);
+    const unsigned execute_stalls = M_EX_MUL_CYCLES + M_EX_DIV_CYCLES - 2;
+    CHECK(cpu.clock == 11 + execute_stalls && core.stats.retired == 5);
+    CHECK(core.stats.execute_stalls == execute_stalls);
     CHECK(core.stats.memory_stalls == 2 && core.stats.stalls == 0);
     CHECK(cpu.regs[3] == 84 && cpu.regs[5] == 4 && cpu.regs[6] == 8 && ram[0] == 8);
     uint64_t total = cpu.clock;
@@ -528,7 +530,7 @@ static void test_m_timing(void)
         cpu.regs[1] = 21; cpu.regs[2] = 4;
         in_core_run(&core, split);
         run();
-        CHECK(cpu.clock == total && core.stats.retired == 5 && core.stats.execute_stalls == 33);
+        CHECK(cpu.clock == total && core.stats.retired == 5 && core.stats.execute_stalls == execute_stalls);
         CHECK(cpu.regs[3] == 84 && cpu.regs[5] == 4 && cpu.regs[6] == 8 && ram[0] == 8);
     }
 
@@ -541,7 +543,7 @@ static void test_m_timing(void)
     setup(younger, 3); cpu.regs[1] = 21; cpu.regs[2] = 4;
     run();
     CHECK(cpu.trapped && core.stats.retired == 1 && cpu.regs[3] == 5 && ram[0] == 0);
-    CHECK(core.stats.execute_stalls == 31 && cpu.trap_pc == BASE + 4);
+    CHECK(core.stats.execute_stalls == M_EX_DIV_CYCLES - 1 && cpu.trap_pc == BASE + 4);
 
     uint32_t wrong_path[] = {jal(0,8), reg(4,1), imm(0x13,4,0,0,9)};
     setup(wrong_path, 3); run();
@@ -549,11 +551,11 @@ static void test_m_timing(void)
 
     uint32_t jump[] = {reg(4,1), jal(0,8), store(2,2,0,0), imm(0x13,4,0,0,9)};
     setup(jump, 4); cpu.regs[1] = 21; cpu.regs[2] = 4;
-    in_core_run(&core, 10);
+    in_core_run(&core, M_EX_DIV_CYCLES + 1);
     CHECK(core.stats.flushes == 0 && cpu.regs[4] == 0 && core.stats.retired == 0);
     run();
     CHECK(core.stats.flushes == 1 && core.stats.retired == 3 && cpu.regs[3] == 5 && cpu.regs[4] == 9);
-    CHECK(ram[0] == 0 && core.stats.execute_stalls == 31);
+    CHECK(ram[0] == 0 && core.stats.execute_stalls == M_EX_DIV_CYCLES - 1);
 }
 
 static void test_run_configuration(void)
@@ -566,18 +568,18 @@ static void test_run_configuration(void)
     cpu.regs[2] = 4;
     run();
 
-    CHECK(core.halted && !cpu.trapped && cpu.clock == 7);
-    CHECK(core.stats.retired == 1 && core.stats.execute_stalls == 2);
+    CHECK(core.halted && !cpu.trapped && cpu.clock == M_EX_MUL_CYCLES + 4);
+    CHECK(core.stats.retired == 1 && core.stats.execute_stalls == M_EX_MUL_CYCLES - 1);
     CHECK(cpu.regs[3] == 84 && cpu.regs[4] == 0 && ram[0] == 0);
     run();
-    CHECK(cpu.clock == 7 && core.stats.retired == 1 && ram[0] == 0);
+    CHECK(cpu.clock == M_EX_MUL_CYCLES + 4 && core.stats.retired == 1 && ram[0] == 0);
 
     setup(p, 3);
     cpu.regs[1] = 21;
     cpu.regs[2] = 4;
     run();
-    CHECK(!cpu.trapped && cpu.clock == 9);
-    CHECK(core.stats.retired == 3 && core.stats.execute_stalls == 2);
+    CHECK(!cpu.trapped && cpu.clock == M_EX_MUL_CYCLES + 6);
+    CHECK(core.stats.retired == 3 && core.stats.execute_stalls == M_EX_MUL_CYCLES - 1);
     CHECK(cpu.regs[3] == 84 && cpu.regs[4] == 9 && ram[0] == 4);
 }
 

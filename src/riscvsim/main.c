@@ -9,6 +9,7 @@
 #include "system/machine.h"
 #include "system/loader.h"
 #include "system/memory.h"
+#include "utils/trace.h"
 
 enum
 {
@@ -200,12 +201,15 @@ static int resolve_stop(const CliConfig *cfg, const Image *image, CoreConfig *co
 static int run_program(const CliConfig *cfg, const Image *image, CoreConfig config,
                        SimMemory *memory)
 {
-    FILE *out = cfg->trace ? fopen(cfg->trace, "w") : NULL;
+    TraceWriter *out = NULL;
+#if ENABLE_TRACE
+    out = cfg->trace ? trace_open(cfg->trace) : NULL;
     if (cfg->trace && !out)
     {
         perror(cfg->trace);
         return STATUS_CONFIG;
     }
+#endif
 
     sim_uart_attach(&memory->uart, 0, stdout);
     config.unrestricted_fetch = image->is_elf;
@@ -214,8 +218,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         .count = image->count,
         .base = image->exec_base,
         .entry = image->entry,
-        .commit_trace = out,
-        .stage_trace = cfg->stage_trace,
+        .trace = out,
         .config = config,
         .throttle = cfg->throttle,
     });
@@ -229,6 +232,9 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         uint64_t batch = remaining < limit ? remaining : limit;
         result = sim_machine_run(&machine, batch);
         remaining -= batch;
+#if ENABLE_TRACE
+        if (trace_failed(out)) break;
+#endif
         if (result != SIM_MACHINE_TIMEOUT)
             break;
     }
@@ -260,12 +266,13 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         fprintf(stderr, "trap: pc=0x%" PRIx64 " cause=%" PRIu64 " tval=0x%" PRIx64 "\n",
                 machine.cpu.trap_pc, machine.cpu.trap_cause, machine.cpu.trap_value);
 
-    if (out)
+#if ENABLE_TRACE
+    if (trace_close(out))
     {
-        int failed = ferror(out);
-        if (fclose(out)) failed = 1;
-        if (failed) status = STATUS_CONFIG;
+        fprintf(stderr, "cannot write trace: %s\n", cfg->trace);
+        status = STATUS_CONFIG;
     }
+#endif
 
     return status;
 }

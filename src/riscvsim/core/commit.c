@@ -2,7 +2,6 @@
 #include "csr.h"
 #include "cpu_state.h"
 #include "mmu.h"
-#include "../utils/trace.h"
 
 /* 判断异常/中断是否委托给 S 模式：M 模式自己处理，其余按 medeleg/mideleg 位判断。 */
 static int trap_delegated(const RISCVSIMCPUState *cpu, uint64_t cause)
@@ -26,8 +25,6 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     cpu->trap_cause = cause;
     cpu->trap_pc = pc;
     cpu->trap_value = tval;
-    if (cause & RV_SIGN)
-        trace_interrupt(core, pc);
 
     if (delegated)
     {
@@ -75,12 +72,8 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     return 1;
 }
 
-static int enter_trap(INCore *core, InsnLatch *l)
+static int enter_trap(INCore *core, const InsnLatch *l)
 {
-    core->simcpu->trap_cause = (uint64_t)(l->exception - 1);
-    core->simcpu->trap_pc = l->pc;
-    core->simcpu->trap_value = l->tval;
-    trace_commit(core, 1, core->simcpu->priv);
     return in_core_enter_trap(core, (uint64_t)(l->exception - 1), l->pc, l->tval);
 }
 
@@ -88,10 +81,7 @@ int in_core_commit(INCore *core)
 {
     if (!core->commit.has_data)
         return 0;
-    trace_stage(core, "WB", core->commit);
     InsnLatch *l = &core->commit.latch;
-    unsigned priv = core->simcpu->priv;
-    (void)priv; /* ENABLE_TRACE=OFF removes the trace call. */
     if (l->exception)
         return enter_trap(core, l);
     unsigned op = l->insn & OPCODE_MASK;
@@ -222,7 +212,6 @@ int in_core_commit(INCore *core)
     core->simcpu->regs[0] = 0;
     core->stats.retired++;
     core->simcpu->instret++;
-    trace_commit(core, 0, priv);
     if (core->config.stop_pc_valid && l->pc == core->config.stop_pc) {
         core->halted = 1;
         return 1;

@@ -31,9 +31,8 @@ add_library(sim_memory STATIC
 )
 configure_sim_target(sim_memory)
 
-# 轨迹功能（阶段日志与提交轨迹）的编译期总开关。关闭时两个 --trace 选项仍然
-# 能解析，但会以退出码 2 拒绝；依赖轨迹的测试在运行期自报跳过。
-option(ENABLE_TRACE "Compile the stage and commit trace support" ON)
+# 关闭时轨迹选项以退出码 2 拒绝，依赖轨迹的测试在运行期自报跳过。
+option(ENABLE_TRACE "Compile per-cycle trace support" ON)
 
 add_library(riscv_core STATIC
     src/riscvsim/core/core.c
@@ -47,7 +46,9 @@ add_library(riscv_core STATIC
     src/riscvsim/core/csr.c
 )
 if(ENABLE_TRACE)
+    find_package(ZLIB REQUIRED)
     target_sources(riscv_core PRIVATE src/riscvsim/utils/trace.c)
+    target_link_libraries(riscv_core PRIVATE ZLIB::ZLIB)
 endif()
 target_include_directories(riscv_core PUBLIC src/riscvsim)
 # 必须用 $<BOOL:> 把 ON/OFF 转成 1/0：直接写 ${ENABLE_TRACE} 会得到
@@ -63,6 +64,7 @@ add_executable(sim src/riscvsim/main.c src/riscvsim/cli.c)
 target_link_libraries(sim PRIVATE sim_machine)
 configure_sim_target(sim)
 
+option(BUILD_TESTING "Build tests and register them with CTest" OFF)
 include(CTest)
 if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)

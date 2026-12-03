@@ -17,22 +17,22 @@
 
 static const char USAGE[] =
     ARCH_NAME " simulator\n"
-    "sim IMAGE [--trace-json FILE] [--base ADDRESS] [--ram-size BYTES]\n"
-    "    [--max-cycles N] [--throttle CYCLES_PER_SEC]\n"
-    "    [--stop-pc ADDRESS|SYMBOL] [--stage-trace]\n"
-    "    [--disk FILE] [--disk-readonly]\n"
-    "IMAGE is a matching ELF executable or a raw little-endian RISC-V image;\n"
-    "raw images load at --base, ELF images use the addresses they carry.\n"
-    "SYMBOL is looked up in the ELF symbol table.\n"
-    "Raw image end drains the pipeline; ELF execution is not bounded by its text window.\n"
-    "stop-pc stops AFTER retirement; ELF runs otherwise stop on trap or cycle limit.\n"
-    "Throttle slows the simulation to CYCLES_PER_SEC for live terminal demos.\n"
-    "--disk attaches an existing raw disk image; writes persist unless --disk-readonly.\n"
-    "Ctrl-C stops cleanly and prints statistics.\n"
-#if !ENABLE_TRACE
-    "This build has tracing disabled; --stage-trace and --trace-json are rejected.\n"
+    "Usage: sim IMAGE [OPTIONS]\n"
+    "IMAGE is a matching ELF executable or a raw little-endian binary.\n"
+    "\nOptions\n"
+    "  --stop-pc ADDRESS|SYMBOL  Stop after the specified instruction retires.\n"
+    "  --max-cycles N           Limit the run to N cycles (default: 100000).\n"
+    "  --base ADDRESS           Load address for a raw image (default: 0x80000000).\n"
+    "  --ram-size BYTES         Override the guest RAM size.\n"
+    "  --disk FILE              Attach an existing raw disk image. Writes persist.\n"
+    "  --disk-readonly          Attach the disk read-only.\n"
+    "  --throttle CPS           Limit simulated cycles per second. Zero runs at full speed.\n"
+#if ENABLE_TRACE
+    "  --trace FILE             Write compressed per-cycle state and events (.rvt).\n"
+#else
+    "This build has tracing disabled.\n"
 #endif
-    "Exit: 0 completed, 1 trap, 2 configuration/I/O error, 3 timeout, 128+signal interrupted.\n";
+    "\nExit: 0 completed, 1 trap, 2 configuration/I/O error, 3 timeout, 128+signal interrupted.\n";
 
 int cli_parse_number(const char *s, uint64_t *out)
 {
@@ -57,21 +57,19 @@ typedef struct OptionSpec
 enum
 {
     OPT_HELP,
-    OPT_TRACE_JSON,
+    OPT_TRACE,
     OPT_BASE,
     OPT_RAM_SIZE,
     OPT_MAX_CYCLES,
     OPT_THROTTLE,
     OPT_STOP_PC,
     OPT_DISK,
-    OPT_DISK_READONLY,
-    OPT_STAGE_TRACE
+    OPT_DISK_READONLY
 };
 
 static const OptionSpec OPTION_SPECS[] = {
     {"--help", 0, OPT_HELP},
-    {"--stage-trace", 0, OPT_STAGE_TRACE},
-    {"--trace-json", 1, OPT_TRACE_JSON},
+    {"--trace", 1, OPT_TRACE},
     {"--base", 1, OPT_BASE},
     {"--ram-size", 1, OPT_RAM_SIZE},
     {"--max-cycles", 1, OPT_MAX_CYCLES},
@@ -88,6 +86,13 @@ static const OptionSpec *find_option(const char *name)
         if (!strcmp(OPTION_SPECS[i].name, name))
             return &OPTION_SPECS[i];
     return NULL;
+}
+
+static int same_file(const char *left, const char *right)
+{
+    struct stat a, b;
+    return left && right && (!strcmp(left, right) ||
+        (!stat(left, &a) && !stat(right, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino));
 }
 
 ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
@@ -121,10 +126,7 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
         case OPT_HELP:
             fputs(USAGE, stdout);
             return PARSE_HELP;
-        case OPT_STAGE_TRACE:
-            cfg->stage_trace = 1;
-            break;
-        case OPT_TRACE_JSON:
+        case OPT_TRACE:
             cfg->trace = value;
             break;
         case OPT_STOP_PC:
@@ -192,33 +194,21 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
         fputs("--disk-readonly requires --disk\n", stderr);
         return PARSE_ERROR;
     }
-    struct stat input_stat, output_stat;
-    int same_trace = cfg->trace && (!strcmp(cfg->image, cfg->trace) ||
-        (!stat(cfg->image, &input_stat) && !stat(cfg->trace, &output_stat) &&
-         input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino));
-    if (cfg->trace && cfg->disk)
-        same_trace |= !strcmp(cfg->disk, cfg->trace) ||
-            (!stat(cfg->disk, &input_stat) && !stat(cfg->trace, &output_stat) &&
-             input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino);
-    if (same_trace)
+    if (same_file(cfg->image, cfg->trace) || same_file(cfg->disk, cfg->trace))
     {
         fputs("trace output must differ from input image and disk\n", stderr);
         return PARSE_ERROR;
     }
-    if (cfg->disk && (!strcmp(cfg->image, cfg->disk) ||
-        (!stat(cfg->image, &input_stat) && !stat(cfg->disk, &output_stat) &&
-         input_stat.st_dev == output_stat.st_dev && input_stat.st_ino == output_stat.st_ino)))
+    if (same_file(cfg->image, cfg->disk))
     {
         fputs("disk must differ from executable image\n", stderr);
         return PARSE_ERROR;
     }
 
 #if !ENABLE_TRACE
-
-    if (cfg->stage_trace || cfg->trace)
+    if (cfg->trace)
     {
-        fprintf(stderr, "%s is disabled in this build; reconfigure with -DENABLE_TRACE=ON\n",
-                cfg->stage_trace ? "--stage-trace" : "--trace-json");
+        fputs("--trace is disabled in this build; reconfigure with -DENABLE_TRACE=ON\n", stderr);
         return PARSE_ERROR;
     }
 #endif

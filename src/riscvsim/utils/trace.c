@@ -1,54 +1,294 @@
-/* 只在 ENABLE_TRACE=1 时参与编译。关闭时 trace.h 把两个函数定义成宏，本文件
- * 里的函数定义会展开成非法语句，所以由 CMakeLists.txt 从源列表里整体去掉，
- * 而不是在本文件里加条件编译。 */
+/* RVT1 wire format: see docs/trace-format.md. */
 #include "trace.h"
 #include "../core/core.h"
 #include "../core/cpu_state.h"
+#include "../core/csr.h"
 #include "../core/opcodes.h"
-#include <inttypes.h>
-#include <stdio.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
 
-void trace_stage(const INCore *core, const char *name, CPUStage stage)
+enum
 {
-    if (!core->trace || !stage.has_data) return;
-    printf("cycle=%" PRIu64 " %-3s pc=0x%016" PRIx64 " insn=0x%08" PRIx32 "\n",
-           core->simcpu->clock + 1, name, stage.latch.pc, stage.latch.insn);
+    FETCH_PC, NEXT_PC, FLAGS, TIME, IRQ_LINES, TLB_GENERATION,
+    RESERVATION_PA, RESERVATION_WIDTH, EVENT, WRITE_VALUE, STORE_VALUE,
+    STAGES
+};
+
+enum
+{
+    ST_STATE, ST_PC, ST_INSN, ST_CAUSE, ST_TVAL,
+    ST_RS1, ST_RS2, ST_IMM, ST_RD, ST_CSR, ST_RESULT, ST_EX_CYCLES,
+    ST_VA, ST_PA, ST_FIELDS
+};
+
+enum
+{
+    CSR_START = STAGES + 5 * ST_FIELDS,
+    CSR_COUNT = 21,
+    FRAME_FIELDS = CSR_START + CSR_COUNT,
+    BLOCK_CYCLES = 4096
+};
+
+enum StageState { ADVANCE = 1, WAITING, HELD, FLUSHED, RETIRED, TRAP };
+enum StageFields { LATCH_ONLY, OPERANDS, EXECUTION, ADDRESSES };
+enum ColumnMode { ZERO, XOR, DELTA };
+
+struct TraceWriter
+{
+    gzFile file;
+    int failed;
+    unsigned count;
+    uint64_t frames[BLOCK_CYCLES][FRAME_FIELDS];
+};
+
+static void write_bytes(TraceWriter *trace, const void *data, unsigned size)
+{
+    if (!trace->failed && gzwrite(trace->file, data, size) != (int)size)
+        trace->failed = 1;
 }
 
-static void trace_event(const INCore *core, const InsnLatch *l, int trap,
-                        unsigned priv, int interrupt)
+TraceWriter *trace_open(const char *path)
 {
-    if (!core->commit_trace) return;
-    unsigned op = l->insn & OPCODE_MASK;
-    unsigned width = op == OPCODE_STORE ? 1u << ((l->insn >> 12) & 3) : 0;
-    unsigned atomic_op = l->insn >> 27;
+    TraceWriter *trace = malloc(sizeof(*trace));
+    if (!trace) return NULL;
+    errno = 0;
+    trace->file = gzopen(path, "wb9");
+    if (!trace->file)
+    {
+        const int error = errno;
+        free(trace);
+        errno = error ? error : ENOMEM;
+        return NULL;
+    }
+    trace->failed = 0;
+    trace->count = 0;
+    (void)gzbuffer(trace->file, 65536);
+    static const uint8_t header[] = {'R', 'V', 'T', '1', RISCV_XLEN};
+    write_bytes(trace, header, sizeof(header));
+    return trace;
+}
+
+int trace_failed(const TraceWriter *trace)
+{
+    return trace && trace->failed;
+}
+
+static uint64_t zigzag_delta(uint64_t value, uint64_t previous)
+{
+    const uint64_t delta = value - previous;
+    return (delta << 1) ^ (UINT64_C(0) - (delta >> 63));
+}
+
+static unsigned varint_size(uint64_t word)
+{
+    unsigned bytes = 1;
+    for (; word >= 128; word >>= 7) ++bytes;
+    return bytes;
+}
+
+static uint8_t *put_varint(uint8_t *out, uint64_t word)
+{
+    for (; word >= 128; word >>= 7)
+        *out++ = (uint8_t)(word | 128);
+    *out++ = (uint8_t)word;
+    return out;
+}
+
+static enum ColumnMode column_mode(const TraceWriter *trace, unsigned field)
+{
+    uint64_t previous = 0;
+    uint64_t nonzero = 0;
+    unsigned xor_size = 0;
+    unsigned delta_size = 0;
+    for (unsigned row = 0; row < trace->count; ++row)
+    {
+        const uint64_t value = trace->frames[row][field];
+        nonzero |= value;
+        xor_size += varint_size(value ^ previous);
+        delta_size += varint_size(zigzag_delta(value, previous));
+        previous = value;
+    }
+    if (!nonzero) return ZERO;
+    return delta_size < xor_size ? DELTA : XOR;
+}
+
+static void write_block(TraceWriter *trace)
+{
+    uint8_t header[2 + (FRAME_FIELDS + 3) / 4] = {
+        (uint8_t)trace->count, (uint8_t)(trace->count >> 8)
+    };
+    enum ColumnMode modes[FRAME_FIELDS];
+    for (unsigned field = 0; field < FRAME_FIELDS; ++field)
+    {
+        modes[field] = column_mode(trace, field);
+        header[2 + field / 4] |= (uint8_t)(modes[field] << (2 * (field % 4)));
+    }
+    write_bytes(trace, header, sizeof(header));
+
+    uint8_t column[BLOCK_CYCLES * 10];
+    for (unsigned field = 0; field < FRAME_FIELDS && !trace->failed; ++field)
+    {
+        if (modes[field] == ZERO) continue;
+        uint8_t *out = column;
+        uint64_t previous = 0;
+        for (unsigned row = 0; row < trace->count; ++row)
+        {
+            const uint64_t value = trace->frames[row][field];
+            out = put_varint(out, modes[field] == XOR ? value ^ previous : zigzag_delta(value, previous));
+            previous = value;
+        }
+        write_bytes(trace, column, (unsigned)(out - column));
+    }
+    trace->count = 0;
+}
+
+int trace_close(TraceWriter *trace)
+{
+    if (!trace) return 0;
+    if (trace->count && !trace->failed) write_block(trace);
+    const uint8_t end[] = {0, 0};
+    write_bytes(trace, end, sizeof(end));
+    const int failed = gzclose(trace->file) != Z_OK || trace->failed;
+    free(trace);
+    return failed;
+}
+
+static int is_memory_instruction(uint32_t insn)
+{
+    const unsigned op = insn & OPCODE_MASK;
+    return op == OPCODE_LOAD || op == OPCODE_STORE || op == OPCODE_AMO;
+}
+
+static void capture_stage(uint64_t *out, const CPUStage *stage, enum StageState state,
+                          enum StageFields fields)
+{
+    if (!stage || !stage->has_data) return;
+    const InsnLatch *l = &stage->latch;
+    out[ST_STATE] = state;
+    out[ST_PC] = rv_word(l->pc);
+    out[ST_INSN] = l->insn;
+    if (l->exception)
+    {
+        out[ST_CAUSE] = l->exception; /* Architectural cause + 1, with zero meaning no exception. */
+        out[ST_TVAL] = rv_word(l->tval);
+        if (state == TRAP && is_memory_instruction(l->insn)) out[ST_VA] = l->mem_addr;
+    }
+    else if (fields == OPERANDS || fields == EXECUTION)
+    {
+        out[ST_RS1] = rv_word(l->rs1_value);
+        out[ST_RS2] = rv_word(l->rs2_value);
+        out[ST_IMM] = rv_word(l->imm);
+        if (l->writes_rd) out[ST_RD] = l->rd;
+        if ((l->insn & OPCODE_MASK) == OPCODE_SYSTEM && ((l->insn >> 12) & 7))
+            out[ST_CSR] = l->csr_addr;
+        if (fields == EXECUTION)
+        {
+            out[ST_RESULT] = rv_word(l->result);
+            out[ST_EX_CYCLES] = l->ex_cycles_left;
+        }
+    }
+    else if (fields == ADDRESSES && is_memory_instruction(l->insn))
+    {
+        out[ST_VA] = l->mem_addr;
+        out[ST_PA] = rv_word(l->mem_paddr);
+    }
+}
+
+static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt, unsigned irq_priv)
+{
+    if (interrupt >= 0) out[EVENT] = ((unsigned)(interrupt + 1) << 9) | (irq_priv << 16);
+    const InsnLatch *l = &commit->latch;
+    if (!commit->has_data || l->exception) return;
+    if (l->writes_rd && l->rd)
+    {
+        out[EVENT] |= l->rd;
+        out[WRITE_VALUE] = l->result;
+    }
+
+    const unsigned op = l->insn & OPCODE_MASK;
+    const unsigned atomic_op = l->insn >> 27;
+    unsigned width = 0;
+    if (op == OPCODE_STORE) width = 1u << ((l->insn >> 12) & 3);
     if (op == OPCODE_AMO && atomic_op != 2 && (atomic_op != 3 || !l->result))
         width = 1u << ((l->insn >> 12) & 7);
-    unsigned mask = !trap && width ? (1u << width) - 1u : 0;
-    int wen = !trap && l->writes_rd && l->rd;
-    uint64_t data = mask ? (op == OPCODE_AMO ? l->mem_value : l->rs2_value) : 0;
-    if (mask && width < 8) data &= (UINT64_C(1) << (width * 8)) - 1;
-    fprintf(core->commit_trace,
-        "{\"type\":\"%s\",\"cycle\":%" PRIu64 ",\"seq\":%" PRIu64
-        ",\"priv\":%u,\"pc\":\"0x%016" PRIx64 "\",\"insn\":\"0x%08" PRIx32
-        "\",\"wen\":%d,\"rd\":%u,\"wdata\":\"0x%016" PRIx64
-        "\",\"mem_addr\":\"0x%016" PRIx64 "\",\"mem_wmask\":%u,"
-        "\"mem_wdata\":\"0x%016" PRIx64 "\",\"trap\":%s,\"cause\":%" PRIu64 ","
-        "\"tval\":\"0x%016" PRIx64 "\"}\n",
-        interrupt ? "interrupt" : trap ? "trap" : "commit", core->simcpu->clock + 1,
-        core->stats.retired, priv, l->pc, l->insn, wen, wen ? l->rd : 0,
-        wen ? l->result : 0, (op == OPCODE_LOAD || op == OPCODE_STORE || op == OPCODE_AMO) ? l->mem_addr : 0,
-        mask, data, trap ? "true" : "false",
-        trap ? core->simcpu->trap_cause : 0, trap ? l->tval : 0);
+    if (width)
+    {
+        out[EVENT] |= width << 5;
+        const uint64_t value = op == OPCODE_AMO ? l->mem_value : l->rs2_value;
+        out[STORE_VALUE] = width < 8 ? value & ((UINT64_C(1) << (width * 8)) - 1) : value;
+    }
 }
 
-void trace_commit(const INCore *core, int trap, unsigned priv)
+static void capture_control(uint64_t *out, const RISCVSIMCPUState *cpu)
 {
-    trace_event(core, &core->commit.latch, trap, priv, 0);
+    out[TIME] = cpu->time;
+    out[IRQ_LINES] = rv_word(cpu->interrupt_lines);
+#if RISCV_XLEN == 64
+    out[TLB_GENERATION] = cpu->tlb_generation;
+#endif
+    if (cpu->reservation_valid)
+    {
+        out[RESERVATION_PA] = rv_word(cpu->reservation_addr);
+        out[RESERVATION_WIDTH] = cpu->reservation_width;
+    }
+    const uint64_t *csr = cpu->csr;
+    const uint64_t pending = csr_interrupt_pending(cpu);
+    const uint64_t delegated = csr[CSR_MIDELEG];
+    const uint64_t registers[] = {
+        csr[CSR_MSTATUS], csr[CSR_MSTATUS] & SSTATUS_MASK,
+        csr[CSR_MIE], pending, csr[CSR_MIE] & delegated, pending & delegated,
+        delegated, csr[CSR_MEDELEG], csr[CSR_SATP], csr[CSR_MTVEC], csr[CSR_MEPC],
+        csr[CSR_MCAUSE], csr[CSR_MTVAL], csr[CSR_MSCRATCH], csr[CSR_STVEC], csr[CSR_SEPC],
+        csr[CSR_SCAUSE], csr[CSR_STVAL], csr[CSR_SSCRATCH], csr[CSR_MCOUNTEREN], csr[CSR_SCOUNTEREN]
+    };
+    _Static_assert(sizeof(registers) / sizeof(*registers) == CSR_COUNT, "RVT1 CSR count");
+    for (unsigned index = 0; index < CSR_COUNT; ++index)
+        out[CSR_START + index] = rv_word(registers[index]);
 }
 
-void trace_interrupt(const INCore *core, uint64_t pc)
+void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
+                 int control_flush, int interrupt, unsigned irq_priv)
 {
-    const InsnLatch event = {.pc = pc};
-    trace_event(core, &event, 1, core->simcpu->priv, 1);
+    TraceWriter *trace = core->trace;
+    if (trace->failed) return;
+    uint64_t *out = trace->frames[trace->count++];
+    memset(out, 0, sizeof(trace->frames[0]));
+
+    const int hold_id = core->memory_stalled || core->execute_stalled || core->stalled;
+    const int issue = !hold_id && core->next_execute.has_data;
+    const int mem_advance = core->next_commit.has_data;
+    const int ex_advance = core->next_memory.has_data && !core->memory_stalled;
+    const unsigned redirect = core->redirected ? 1 : control_flush && !core->halted ? 2 : 0;
+    const unsigned stall = core->memory_stalled ? 3 : core->execute_stalled ? 2 :
+                           core->stalled ? 1 : core->irq_draining ? 4 : 0;
+    const unsigned flush = control_flush ? 4 : core->next_commit.latch.exception ? 3 :
+                           core->next_memory.latch.exception || core->redirected ? 2 :
+                           core->next_execute.latch.exception ? 1 : 0;
+
+    out[FETCH_PC] = rv_word(fetch_pc);
+    out[NEXT_PC] = rv_word(core->fetch_pc);
+    out[FLAGS] = priv | (redirect << 2) | ((unsigned)!!core->halted << 4) |
+                 ((unsigned)!!core->irq_draining << 5) | (stall << 6) | (flush << 9) |
+                 ((unsigned)core->simcpu->priv << 12);
+    /* IF data is next_decode when the old ID latch has not been held. */
+    capture_stage(out + STAGES, hold_id ? NULL : &core->next_decode, ADVANCE, LATCH_ONLY);
+    capture_stage(out + STAGES + ST_FIELDS, issue ? &core->next_execute : &core->decode,
+                  issue ? ADVANCE : core->stalled ? WAITING : hold_id ? HELD : FLUSHED,
+                  issue ? OPERANDS : LATCH_ONLY);
+    capture_stage(out + STAGES + 2 * ST_FIELDS, ex_advance ? &core->next_memory :
+                  core->execute_stalled ? &core->next_execute : &core->execute,
+                  ex_advance ? ADVANCE : core->execute_stalled ? WAITING :
+                  core->memory_stalled ? HELD : FLUSHED,
+                  ex_advance || core->execute_stalled ? EXECUTION : LATCH_ONLY);
+    capture_stage(out + STAGES + 3 * ST_FIELDS, mem_advance ? &core->next_commit :
+                  core->memory_stalled ? &core->next_memory : &core->memory,
+                  mem_advance ? ADVANCE : core->memory_stalled ? WAITING : FLUSHED,
+                  mem_advance || core->memory_stalled ? ADDRESSES : LATCH_ONLY);
+    capture_stage(out + STAGES + 4 * ST_FIELDS, &core->commit,
+                  core->commit.latch.exception ? TRAP : RETIRED, ADDRESSES);
+    capture_events(out, &core->commit, interrupt, irq_priv);
+    capture_control(out, core->simcpu);
+    if (trace->count == BLOCK_CYCLES) write_block(trace);
 }

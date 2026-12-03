@@ -1,27 +1,47 @@
-# Python 轨迹工具
+# 回放、反汇编与差分工具
 
 Python 脚本只依赖 Python 3 标准库；Spike 差分另需 Spike 可执行文件。先按 [README](../README.md#构建) 构建模拟器，再在项目根目录运行。以下示例使用 RV64 构建，并要求 `ENABLE_TRACE=ON`。
 
-## 阶段日志转 CSV
+## CPU 数据通路回放
+
+`--trace FILE` 把每拍的流水线状态、控制寄存器和架构事件写入 RVT 无损压缩文件。采集端对字段分列，使用差分变长整数编码，再对数据流做 gzip 压缩。 [RVT 文件格式](../docs/trace-format.md)
 
 ```bash
 mkdir -p out
-./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf --stop-pc test_done --stage-trace > out/trace.log
-python3 tools/trace_csv.py out/trace.log -o out/trace.csv
+./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf \
+  --stop-pc test_done --trace out/cpu-trace.rvt
 ```
 
-`trace_csv.py` 只接受原始阶段日志，只输出 CSV，不提供 JSONL 转换、HTML 展示或轨迹比较。
-CSV 列固定为 `cycle,stage,pc,insn`，按周期和 IF/ID/EX/MEM/WB 阶段顺序排列；PC 和机器码为十六进制字符串。
-空行及 `clock = ..., retired = ...` 汇总行会跳过；无法识别的行、无效数值、重复周期/阶段和没有事件的输入会报错。
-输出目录自动创建，同名输出文件会覆盖。退出码：0 成功，2 输入或使用错误。
+在浏览器直接打开 `tools/trace_view.html`，点击「轨迹 RVT」选择 `out/cpu-trace.rvt`。使用支持 `DecompressionStream` 的浏览器即可离线解码。播放速度以每秒显示的模拟周期数计。拖动时间轴、点击单步按钮或用左右方向键切换周期时，播放会暂停。
 
-当前模拟器的运行统计写到 stderr，阶段日志写到 stdout。保持示例中的 `>` 重定向即可；串口字符也写到 stdout，带 UART 输出的日志可能不符合 CSV 工具的阶段行格式。
+汇编窗口先显示轨迹中出现的指令。选取「镜像」可补全 ELF 可执行段或裸镜像的反汇编。裸镜像的首地址取自轨迹的首拍 PC。窗口用 IF、ID、EX、MEM、WB 标记本拍各级的指令。自动跟随默认定位到 IF，点选流水段后跟随该段。取消「自动跟随」可以边播放边滚动浏览。寄存器、锁存值和写回值按 RV32 或 RV64 位宽切换为十六进制、有符号十进制或无符号十进制。地址和机器码采用十六进制。
 
-阶段日志只记录指令所在阶段，不包含寄存器写回值、内存写入值等提交结果。WB 事件也可能是异常指令，不能直接当作退休数。
+每条记录描述一个周期。IF 显示本拍取指，ID、EX、MEM、WB 显示在该拍处理或保留的指令，阶段箭头显示时钟边沿的实际传递。结构图里的 PC 是本拍开始的待取指地址，点选 IF 可对照下一拍的 PC。寄存器堆显示该拍写回后的值。普通 load/store 在 WB 执行实际存取，原子操作在 MEM 执行。
+
+导入轨迹时默认不选中流水段。点击流水段可在汇编下方查看锁存值和指令细节，点击空白处可清除选中并收起详情。面板内可滚动，整数寄存器固定排在流水线下方。
+
+流水段和汇编标记用绿色表示前进或退休，珊瑚红表示空闲，琥珀色表示停顿，蓝色表示保留，紫色表示冲刷，深红表示陷阱。蓝色描边标出所选流水段，绿色高亮标出本拍写回的整数寄存器。流水线下方显示本拍停顿或冲刷的原因。
+
+CPI 曲线显示滑动窗口的「周期数 ÷ 退休指令数」。导入时按轨迹总周期数选择窗口，例如 10 万拍选 100 拍，100 万拍选 1000 拍。可在图上方手动修改，点击「自动」恢复按长度选择。窗口为 N 拍时，横轴从第 N+1 拍开始，使用相隔 N 拍的两条记录计算退休数差值。概览从导入时计算的摘要中保留分段峰谷，放大后可查看逐拍曲线。当前拍的读数保留两位小数，窗口内没有指令退休时显示为「—」。
+
+在图上滚动鼠标滚轮或点击「+」「−」可缩放时间轴。放大后可拖动图面或下方的滚动条平移，「全览」恢复完整范围。勾选「跟随当前拍」后，当前拍移出视窗时会自动平移。窗口未满时，游标停在图表左侧。点击图中可跳到对应周期。纵轴随可见 CPI 范围调整刻度，拖动图下沿的手柄可改变图高。
+
+控制状态包括 CSR、中断信号、设备时间和 LR/SC 保留状态。页面可展开 CSR 明细，圆点标记相对上一拍变化的值。RV64 还显示 `satp` 的 Sv39 根页表地址和 TLB 世代。
+
+RVT1 的 gzip 外层会在导入时完整解压。回放保留二进制数据和块索引，按需展开当前查看的数据块，并用索引恢复寄存器和退休计数。长程序可用 `--max-cycles` 限定采集周期数。
+
+## 命令行反汇编
+
+`disasm.py` 逐行打印地址、机器码和汇编。ELF 位宽从文件头读取，裸镜像可以指定 `--xlen` 和 `--base`。浏览器和命令行共用 `riscv_disasm.js` 里的指令表。
+
+```bash
+python3 tools/disasm.py programs/testcode/prebuilt/rv64/diff_smoke.elf
+python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
+```
 
 ## 提交结果差分（Spike）
 
-`sim IMAGE --trace-json FILE` 将架构事件写入独立 JSONL 文件，与阶段日志是两种格式。每条记录包含 PC、机器码、事件发生前的特权级 `priv`（U=0、S=1、M=3）、寄存器写回、访存地址和内存写入，以及 `cause`/`tval`。
+`spike_compare.py` 用 `--trace` 采集轨迹，再从每拍的 `events` 提取架构事件。每条事件包含 PC、机器码、事件发生前的特权级 `priv`（U=0、S=1、M=3）、寄存器写回、访存地址和内存写入，以及 `cause` 和 `tval`。同一拍既有退休又有中断时，退休事件排在前面。
 
 | `type` | 含义 |
 | --- | --- |
@@ -79,17 +99,4 @@ CTest 中的 `tools` 组检查解析器、负向比较和这些预编译程序�
 
 ## xv6 构建补丁
 
-[rv64ima.patch](../programs/xv6/rv64ima.patch) 将固定 xv6 的内核、汇编和用户程序统一为 RV64IMA、CSR/FENCE.I 扩展和 LP64 ABI，并补充现代 VirtIO MMIO 必需的 VERSION_1 特性协商。补丁应用、早期版本升级及 QEMU 对照命令见 [启动验收](../docs/xv6-console.md)。
-
-## xv6 shell 验收
-
-`xv6_smoke.py` 使用已有内核，复制磁盘后启动模拟器，通过宿主 stdin/stdout 检查真实 shell 命令，不加入默认 CTest。建议使用 RV64 Release、轨迹 OFF：
-
-```bash
-python3 tools/xv6_smoke.py --sim build/sim
-python3 tools/xv6_smoke.py --sim build/sim --usertest copyin
-```
-
-默认读取 `out/xv6/kernel/kernel` 和 `out/xv6/fs.img`，将副本与日志保存在 `out/xv6-run/`；可用 `--kernel`、`--disk`、`--out` 修改。依次验证启动 shell、`echo`、`ls`、`cat README`、文件创建和读回；`--usertest` 可重复指定命名用例，并检查该用例确实执行且报告通过。每次运行重新复制磁盘，运行中的写入不会修改源镜像。
-
-`--timeout` 是每次等待提示符的宿主秒数，默认 1200；`--max-cycles` 是整个客户机运行的周期上限，默认 200 亿。完成后发送 SIGINT 并检查受控退出；超时、提前退出或检查失败返回非零。控制台、stderr 和 `summary.json` 保留诊断，详细设备范围及复现条件见 [VirtIO 块设备](../docs/virtio.md)。
+[rv64ima.patch](../programs/xv6/rv64ima.patch) 将固定 xv6 的内核、汇编和用户程序统一为 RV64IMA、CSR/FENCE.I 扩展和 LP64 ABI，补充 VirtIO MMIO 的 VERSION_1 特性协商，并把启动时的空闲页处理缩减为建立空闲链表。补丁应用和升级见 [启动验收](../docs/xv6-console.md)。

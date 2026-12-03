@@ -64,8 +64,7 @@ void sim_machine_init(SimMachine *machine, SimMemory *memory, const SimMachineSe
         .bus = sim_memory_bus(memory),
         .interrupt_pending = machine_interrupt_pending,
         .read_time = machine_time,
-        .commit_trace = setup->commit_trace,
-        .stage_trace = setup->stage_trace,
+        .trace = setup->trace,
         .config = setup->config,
     });
 }

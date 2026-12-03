@@ -1,5 +1,4 @@
 #include "core_internal.h"
-#include "../utils/trace.h"
 
 static int signed_less(uint64_t a, uint64_t b)
 {
@@ -39,7 +38,6 @@ void in_core_execute(INCore *core)
 {
     if (!core->execute.has_data)
         return;
-    trace_stage(core, "EX", core->execute);
     core->next_memory = core->execute;
     InsnLatch *l = &core->next_memory.latch;
     if (l->exception)

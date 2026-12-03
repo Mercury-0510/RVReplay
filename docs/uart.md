@@ -42,7 +42,7 @@ IER bit 1 从关闭转为开启时锁存一次 THRE 中断，读取 THRE 对应�
 
 [main.c](../src/riscvsim/main.c) 将 UART 连接到 stdin/stdout；`uart.c` 使用 `poll(..., 0)` 检查输入是否就绪，再用 `read()` 读取字符，输出使用 `fputc()` 和 `fflush()`。[machine.c](../src/riscvsim/system/machine.c) 每 256 个模拟周期检查输入，限速模式每拍检查。没有输入时不会阻塞 CPU；MMIO 的实际读写在指令退休时生效，探测和被冲刷的指令不会消费输入或输出字符。
 
-保留宿主终端默认设置：通常按回车后交付整行输入，输入时的屏幕显示来自终端 ECHO。直接交互可使用 `--throttle 10000 --max-cycles 10000000` 留出输入时间。串口 stdout 与模拟统计 stderr 分开；阶段轨迹也使用 stdout，查看纯串口输出时不要开启 `--stage-trace`。
+宿主终端通常在按回车后交付整行输入，输入时的屏幕显示来自终端 ECHO。直接交互可使用 `--throttle 10000 --max-cycles 10000000` 留出输入时间。串口用 stdout，运行统计用 stderr，`--trace` 将轨迹写到指定文件。
 
 FCR 清接收 FIFO 会丢弃已经到达设备队列的输入，包括初始化之前从宿主管道读入的字节。16550 回显示例不清接收 FIFO，方便用管道验证；xv6 初始化会清 FIFO，交互输入应等启动完成后发送。
 

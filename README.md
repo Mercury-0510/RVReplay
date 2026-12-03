@@ -1,6 +1,6 @@
 # riscv-sim
 
-用 C 编写的、可选择 RV32IMA/RV64IMA 的五级流水模拟器，用于学习指令执行、流水线时序和处理器验证。提供命令行运行、流水轨迹 CSV 导出和 Spike 差分工具。
+用 C 编写的、可选择 RV32IMA/RV64IMA 的五级流水模拟器，用于学习指令执行、流水线时序和处理器验证。提供命令行运行、CPU 数据通路回放和 Spike 差分工具。
 
 ## 当前状态
 
@@ -13,31 +13,30 @@
 
 ## 快速开始
 
-需要 CMake 3.20+、支持 C11 和 `__int128` 的 GCC/Clang 编译器；宿主终端使用 POSIX 接口（如 Linux）。默认构建测试时还需要 Python 3，Python 工具仅使用标准库。运行仓库中的预编译示例不需要 RISC-V 交叉工具链或 Spike；重编客户机镜像需要交叉工具链，Spike 差分验证需要另行安装 Spike。
+需要 CMake 3.20+、支持 C11 和 `__int128` 的 GCC/Clang 编译器；宿主终端使用 POSIX 接口（如 Linux）。启用轨迹采集需要 zlib 开发库，启用测试需要 Python 3。Python 工具仅使用标准库。运行仓库中的预编译示例不需要 RISC-V 交叉工具链或 Spike；重编客户机镜像需要交叉工具链，Spike 差分验证需要另行安装 Spike。
 
 以下命令在项目根目录执行。
 
 ### 构建
 
-使用以下模板，按需修改或省略 `-D` 参数：
+日常运行使用 `Release`。需要用调试器单步查看模拟器的 C 代码时，将 `CMAKE_BUILD_TYPE` 改为 `Debug`。
 
 ```bash
 cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_BUILD_TYPE=Release \
   -DRISCV_XLEN=64 \
-  -DENABLE_TRACE=ON \
-  -DBUILD_TESTING=ON
+  -DENABLE_TRACE=ON
 cmake --build build -j4
 ```
 
 `-S .` 指定源码目录，`-B build` 指定构建目录，`-j4` 使用 4 个并行编译任务。
 
-| 可选参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `CMAKE_BUILD_TYPE` | 未指定 | `Debug` 便于调试；`Release` 开启优化，适合 xv6 启动验证 |
-| `RISCV_XLEN` | `64` | 客户机位宽，可选 `32` 或 `64`；不改变宿主机编译器位宽 |
-| `ENABLE_TRACE` | `ON` | 关闭可减少逐拍开销；关闭后拒绝 `--stage-trace` 和 `--trace-json` |
-| `BUILD_TESTING` | `ON` | 是否编译测试程序并支持通过 CTest 运行测试；关闭后构建模拟器无需 Python |
+| 可选参数           | 默认值 | 说明                                                                   |
+| ------------------ | ------ | ---------------------------------------------------------------------- |
+| `CMAKE_BUILD_TYPE` | 未指定 | `Release` 开启优化，适合日常运行和启动 xv6。`Debug` 便于单步调试。   |
+| `RISCV_XLEN`       | `64`   | 客户机位宽，可选 `32` 或 `64`；不改变宿主机编译器位宽                  |
+| `ENABLE_TRACE`     | `ON`   | 编译 `--trace` 采集功能并链接 zlib                                    |
+| `BUILD_TESTING`    | `OFF`  | 启用后编译测试程序、注册 CTest 用例，并需要 Python 3                  |
 
 日常可复用同一个构建目录；需要同时保留不同配置时，再修改 `-B` 目录名，并让后续构建、运行和测试命令使用同一目录。
 
@@ -49,22 +48,31 @@ cmake --build build -j4
 
 ```bash
 ./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf --stop-pc test_done
-ctest --test-dir build --output-on-failure
 ```
 
 RV32 构建使用 `prebuilt/rv32/` 下的镜像。重编示例可执行 `make -B -C programs/testcode XLEN=32` 或 `XLEN=64`，输出到对应的预编译目录。
 
-正常结束时统计信息包含 `retired=33 status=complete`。`--stop-pc` 接受符号名或数字地址；`test_done` 之后是外部环境的退出序列和等待循环，因此示例在该标签处的指令退休后停止。测试需以 `BUILD_TESTING=ON` 配置；`ctest --test-dir build -N` 可列出测试，任一测试失败则整体失败。镜像源码见 [programs/testcode/diff_smoke.S](programs/testcode/diff_smoke.S)，改动后按所选 `XLEN` 重建并一并提交镜像。
+正常结束时统计信息包含 `retired=33 status=complete`。`--stop-pc` 接受符号名或数字地址；`test_done` 之后是外部环境的退出序列和等待循环，因此示例在该标签处的指令退休后停止。镜像源码见 [programs/testcode/diff_smoke.S](programs/testcode/diff_smoke.S)，改动后按所选 `XLEN` 重建并一并提交镜像。
+
+运行回归测试时，显式开启 `BUILD_TESTING`。
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
 
 ### 查看流水轨迹
 
+普通运行省略 `--trace`。需要观察 CPU 时，用默认的 RV64、`ENABLE_TRACE=ON` 构建，并采集一份 RVT 无损压缩逐拍轨迹。
+
 ```bash
 mkdir -p out
-./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf --stop-pc test_done --stage-trace > out/trace.log
-python3 tools/trace_csv.py out/trace.log -o out/trace.csv
+./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf \
+  --stop-pc test_done --trace out/cpu-trace.rvt
 ```
 
-打开 `out/trace.csv`，查看各周期、各阶段的 PC 和机器码。这条路径需要默认构建（`ENABLE_TRACE=ON`）。
+在浏览器打开 `tools/trace_view.html`，选取 `out/cpu-trace.rvt`。可选取原始 ELF 或裸镜像，查看包含未执行指令的反汇编。RV32 构建使用 `prebuilt/rv32/` 下的对应镜像。 [轨迹工具](tools/README.md#cpu-数据通路回放) · [RVT 文件格式](docs/trace-format.md)
 
 运行扩展 Spike 差分（需安装启用提交日志的 Spike）：
 
@@ -76,37 +84,17 @@ python3 tools/spike_compare.py --sim build/sim --suite
 
 镜像位宽必须匹配模拟器：RV32 使用 ELF32/ILP32，RV64 使用 ELF64/LP64。裸镜像用 `--base` 指定装载地址；不支持压缩或浮点指令。裸镜像到末尾后排空流水线，ELF 运行由 `--stop-pc`、异常或周期上限结束，允许执行初始代码区以外的 RAM 代码。`--throttle N` 将目标速度限制为每秒 N 个模拟周期（省略或 0 表示全速），便于串口交互；等待输入时也消耗模拟周期，可配合调大 `--max-cycles`。完整参数可通过 `./build/sim --help` 查看。
 
-### 启动控制台
-
-UART 使用 16550 字节寄存器接口，可以直接运行回显示例：
-
-```bash
-printf 'Hi\n' | ./build/sim programs/testcode/prebuilt/rv64/uart16550_echo.elf --stop-pc test_done
-```
-
-示例收到换行后结束，输入结束但没有换行时会继续等待。寄存器和宿主输入输出见 [UART 设计](docs/uart.md)；固定 xv6 版本、构建补丁、QEMU 对照和实际启动阻塞点见 [启动控制台验收](docs/xv6-console.md)。
-
-验证内核中断、最小任务切换与中断回显：
-
-```bash
-printf 'Hi\n' | ./build/sim programs/testcode/prebuilt/rv64/kernel_interrupt.elf \
-  --stop-pc test_done --max-cycles 100000
-```
-
-程序完成至少四次定时调度并回显换行后结束。中断使能、PLIC 寄存器和验收边界见 [内核中断](docs/interrupts.md)。
-
 ### 运行 xv6 shell
 
-先按 [xv6 构建与启动说明](docs/xv6-console.md)准备固定内核和 `fs.img`，选择 RV64、Release、轨迹 OFF。使用可写磁盘副本启动：
+仓库提供预编译的 `programs/xv6/prebuilt/kernel.elf` 和 `fs.img`。用 RV64 Release 构建模拟器后，可以直接启动 xv6。
 
 ```bash
-mkdir -p out/xv6-run
-cp out/xv6/fs.img out/xv6-run/fs.img
-./build/sim out/xv6/kernel/kernel --disk out/xv6-run/fs.img \
-  --ram-size 134217728 --max-cycles 20000000000
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRISCV_XLEN=64 -DENABLE_TRACE=OFF
+cmake --build build -j4
+./xv6-run.sh
 ```
 
-等待 `$` 后输入命令，Ctrl-C 受控退出并打印统计；输入提前到达时可能被 UART 初始化清除。`--disk` 的写入会持久化到指定文件，`--disk-readonly` 可只读连接镜像；xv6 正常启动使用可写磁盘。设备设计、错误处理和自动验收见 [VirtIO 块设备](docs/virtio.md)。
+脚本每次在 `out/xv6-run/session.*` 创建可写磁盘副本，并打印路径。等待 `$` 后输入命令，按 Ctrl-C 退出。要重编内核或用 QEMU 对照，见 [xv6 构建与启动说明](docs/xv6-console.md)。
 
 ## 项目结构
 
@@ -116,13 +104,13 @@ src/riscvsim/
     cli.c/.h         命令行解析与配置检查
     core/            CPU 状态、五级流水、指令执行、CSR 与 MMU
     system/          机器接线、RAM/MMIO、镜像装载、UART、定时器、PLIC 与 VirtIO
-    utils/           阶段日志与提交轨迹
+    utils/           逐拍轨迹
 programs/            被模拟机器的程序
     testcode/        汇编测试程序、链接脚本与 Makefile
         prebuilt/    预编译 ELF，按 rv32/rv64 分类
-    xv6/             固定 xv6 版本的构建补丁
+    xv6/             固定 xv6 版本的补丁、预编译内核与文件系统镜像
 tests/              C 测试：指令、流水时序、装载与命令行契约；工具测试为 Python
-tools/              轨迹 CSV 导出、Spike 差分与 xv6 shell 验收
+tools/              CPU 回放、反汇编与 Spike 差分
 docs/               功能设计说明
 CMakeLists.txt       构建与测试入口
 ```
@@ -156,26 +144,26 @@ out/
 - [xv6 启动控制台验收](docs/xv6-console.md)：固定版本、构建与启动复现。
 - [xv6 冷启动优化方案](docs/xv6-boot-optimization.md)：缩小 `PHYSTOP` 和对齐宽写的实施与验收步骤。
 - [xv6 指令清单](docs/xv6-commands.md)：常用 shell 命令、用法和测试程序。
-- [轨迹工具](tools/README.md)：阶段日志 CSV 导出与 Spike 差分。
+- [轨迹工具](tools/README.md)介绍浏览器回放和 Spike 差分。
 
-第 6 步代码和基础 shell 验收已有记录；`usertests copyin` 长测曾超时，完整测试集尚未验证，`mkdir` 后执行 `ls` 无输出的运行反馈也仍待定位。具体结果与停止状态见 [启动验收](docs/xv6-console.md#自动验收与日志)。
+第 6 步代码和基础 shell 验收已有记录；`usertests copyin` 长测曾超时，完整测试集尚未验证，`mkdir` 后执行 `ls` 无输出的运行反馈也仍待定位。具体结果与停止状态见 [启动验收](docs/xv6-console.md#验收与日志)。
 
 ## 测试结构
 
 测试合并为八组，使用 `ctest --test-dir build --output-on-failure` 一次运行：
 
-| 文件 | 覆盖范围 |
-| --- | --- |
-| `tests/test_core.c` | RV32/RV64IMA 指令、流水线停顿/冲刷、CSR、异常与返回 |
-| `tests/test_devices.c` | RAM/MMIO、UART、定时器 |
-| `tests/test_system.c` | 高地址总线访存、原子保留、中断和机器运行 |
-| `tests/test_image.c` | ELF32/ELF64 解析、段装载、符号和畸形镜像 |
-| `tests/test_mmu.c` | Sv39 页表、权限、A/D、缺页异常、围栏、虚拟 MMIO 与原子别名 |
-| `tests/test_interrupts.c` | PLIC、UART 中断、委托/屏蔽/返回、统一时间和精确中断边界 |
-| `tests/test_virtio.c` | 块设备协商、队列、DMA、磁盘持久化、中断与错误路径 |
-| `tests/test_tools.py` | 命令行、JSON 提交轨迹、CSV、反汇编和 Spike 工具 |
+| 文件                      | 覆盖范围                                                   |
+| ------------------------- | ---------------------------------------------------------- |
+| `tests/test_core.c`       | RV32/RV64IMA 指令、流水线停顿/冲刷、CSR、异常与返回        |
+| `tests/test_devices.c`    | RAM/MMIO、UART、定时器                                     |
+| `tests/test_system.c`     | 高地址总线访存、原子保留、中断和机器运行                   |
+| `tests/test_image.c`      | ELF32/ELF64 解析、段装载、符号和畸形镜像                   |
+| `tests/test_mmu.c`        | Sv39 页表、权限、A/D、缺页异常、围栏、虚拟 MMIO 与原子别名 |
+| `tests/test_interrupts.c` | PLIC、UART 中断、委托/屏蔽/返回、统一时间和精确中断边界    |
+| `tests/test_virtio.c`     | 块设备协商、队列、DMA、磁盘持久化、中断与错误路径          |
+| `tests/test_tools.py`     | 命令行、逐拍轨迹、回放、反汇编和 Spike 工具                |
 
-`test_util.h` 共用断言和指令编码器。关闭轨迹时仅跳过 Python 中依赖提交轨迹的用例，其余测试照常运行。
+`test_util.h` 共用断言和指令编码器。关闭轨迹时跳过依赖 `--trace` 的用例。
 
 ## 开发
 

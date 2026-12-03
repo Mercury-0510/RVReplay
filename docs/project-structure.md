@@ -13,7 +13,7 @@ riscv-sim/
 │   ├── cli.c / cli.h          命令行与参数检查
 │   ├── core/                  CPU、五级流水线、CSR、MMU
 │   ├── system/                机器接线、物理总线、装载器和设备
-│   └── utils/                 阶段日志与提交轨迹
+│   └── utils/                 逐拍轨迹
 ├── programs/                  在模拟器里执行的客户机程序
 │   ├── testcode/              汇编示例、链接脚本与交叉编译 Makefile
 │   │   └── prebuilt/          随源码维护的 rv32/rv64 ELF 镜像
@@ -65,7 +65,7 @@ riscv-sim/
 - `core/memory.c` 属于 CPU 流水线，处理“这条访存指令应如何访问”。
 - `system/memory.c` 属于物理系统，处理“这个物理地址对应 RAM 还是哪个设备”。
 
-`utils/trace.c / trace.h` 记录阶段日志和架构提交事件，供 CSV、差分和定位问题使用；是否编译由 `ENABLE_TRACE` 控制。
+`utils/trace.c / trace.h` 将逐拍流水线状态和架构事件写入 RVT 压缩轨迹，供回放和 Spike 差分使用。`ENABLE_TRACE` 控制是否编译采集支持。 [RVT 文件格式](trace-format.md)
 
 ## 运行关系与构建目标
 
@@ -94,12 +94,14 @@ CMake 将核心编为 `riscv_core`，物理内存与设备编为 `sim_memory`，
 | `programs/testcode/link.ld` | 客户机内存布局与链接入口 |
 | `programs/testcode/Makefile` | 按 XLEN 重编预编译 ELF |
 | `programs/xv6/rv64ima.patch` | 固定 xv6 的 ISA/ABI 与现代 VirtIO 特性协商补丁 |
+| `programs/xv6/prebuilt/` | 可直接使用的 xv6 内核、初始文件系统镜像和许可证 |
 | `tests/test_*.c` | 七组 C 回归：核心、设备、系统、装载、分页、中断和 VirtIO |
 | `tests/test_tools.py` | Python 工具与模拟器 CLI 回归，第八组 CTest |
-| `tools/disasm.py` | 指令反汇编辅助工具 |
-| `tools/trace_csv.py` | 阶段日志转 CSV |
+| `tools/disasm.py` | 从命令行反汇编 ELF 或裸镜像 |
+| `tools/trace_view.html` | 在浏览器导入逐拍轨迹，离线回放 CPU 状态 |
+| `tools/trace_codec.js` / `tools/trace_codec.py` | 为浏览器回放和 Spike 差分解码 RVT |
+| `tools/riscv_disasm.js` | 浏览器反汇编与共用指令表 |
 | `tools/spike_compare.py` | 架构事件与 Spike 差分 |
-| `tools/xv6_smoke.py` | 独立、按需运行的真实 xv6 shell 验收 |
 
 `prebuilt/rv32/` 和 `prebuilt/rv64/` 中的 ELF 是有意随源码维护的客户机镜像。它们让普通构建不依赖交叉工具链；修改对应汇编后应重编并同步维护，不能按临时构建文件清理。
 
@@ -110,7 +112,7 @@ CMake 将核心编为 `riscv_core`，物理内存与设备编为 `sim_memory`，
 | `build/` | 当前宿主编译配置，可日常复用；重新创建时需要重新运行 CMake |
 | `out/spike/rv32/`、`out/spike/rv64/` | 按用例保存差分轨迹与结果，重复运行更新原目录 |
 | `out/xv6/` | 固定提交的第三方源码、内核与原始 `fs.img`；不是模拟器自身源码 |
-| `out/xv6-run/` | 可写运行磁盘副本、最近一次 shell 验收日志和摘要 |
+| `out/xv6-run/` | 可写运行磁盘副本和历史验收日志。启动脚本为每次运行创建 `session.*` 目录 |
 | `out/xv6-logs/` | 启动阶段、QEMU 对照及需保留的超时记录 |
 | `__pycache__/`、`.o`、临时构建目录 | 可重新生成的缓存或中间产物 |
 

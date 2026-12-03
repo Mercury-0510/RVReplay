@@ -1,7 +1,6 @@
 #include "core_internal.h"
 #include "csr.h"
 #include "mmu.h"
-#include "../utils/trace.h"
 
 void in_core_fetch(INCore *core)
 {
@@ -56,7 +55,6 @@ void in_core_fetch(INCore *core)
         core->fetch_index++;
     }
     core->fetch_pc = rv_word(pc + 4);
-    trace_stage(core, "IF", core->fetch);
     core->next_decode = core->fetch;
     core->fetch = (CPUStage){0};
 }

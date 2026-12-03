@@ -20,7 +20,6 @@ xv6 准备请求头、数据缓冲和状态字节
 | [memory.c](../src/riscvsim/system/memory.c) | 保留 MMIO 区域、转发 CPU 访问、管理设备资源 |
 | [machine.c](../src/riscvsim/system/machine.c) | 连接设备中断与 PLIC，在 DMA 写入时使 LR/SC 保留失效 |
 | [cli.c](../src/riscvsim/cli.c)、[main.c](../src/riscvsim/main.c) | 磁盘参数、路径检查、装载、受控退出与 I/O 错误报告 |
-| [xv6_smoke.py](../tools/xv6_smoke.py) | 在磁盘副本上启动 xv6、等待提示符并执行验收命令 |
 
 首版选择同步、功能级设备模型：在一次通知中完成已发布请求，不增加磁盘时延或并行宿主线程。设备访问客户机物理 RAM，不经过 CPU 页表；DMA 不能访问 UART、PLIC 等 MMIO。
 
@@ -105,20 +104,11 @@ ctest --test-dir build -R virtio --output-on-failure
 
 2026-12-01 回归记录：RV32/RV64 各通过 31 个 VirtIO 定向配置，四种位宽/轨迹配置通过八组 CTest，RV64 七组 C 测试通过 ASan/UBSan，既有真实 Spike 差分通过 RV32 六组与 RV64 七组。
 
-真实启动需要固定内核和 `fs.img`。自动验收会复制磁盘，每次更新同一个输出目录：
-
-```bash
-python3 tools/xv6_smoke.py --sim build/sim
-python3 tools/xv6_smoke.py --sim build/sim --usertest copyin
-```
-
-脚本等待 `init: starting sh` 和 shell 提示符后，依次检查 `echo`、`ls`、`cat README`、创建文件和读回；可重复传入 `--usertest NAME` 运行定向用例。输出位于 `out/xv6-run/`，包括磁盘副本、控制台、stderr 与 `summary.json`。全部检查完成后发送 SIGINT，确认受控退出；超时、提前退出、panic 或检查失败都会返回非零。
-
-`--timeout` 控制每次等待提示符的宿主秒数，默认 1200；`--max-cycles` 默认 200 亿。建议 RV64、Release、轨迹 OFF；初始化 128 MiB RAM 和 `usertests` 的空闲页统计均消耗大量模拟周期。具体实测记录见 [启动验收](xv6-console.md)。
+真实启动使用固定内核和 `fs.img` 的副本。进入 xv6 shell 后，可执行 `echo`、`ls`、`cat README` 和文件写入读回检查。启动命令、历史日志和定向用例说明见 [启动验收](xv6-console.md)。
 
 ## 后续范围
 
-当前实现面向固定 xv6 的单核启动和文件系统路径，没有实现多队列、热插拔、在线扩容、请求取消、discard/write-zeroes、设备时序或多核 DMA 一致性。基础 shell 与文件读写已通过；本次 `usertests copyin` 在前置统计相关阶段等待超时，未报告用例结果，完整测试集尚未验证，详见 [长测记录](xv6-console.md#自动验收与日志)。扩大验证范围时应保留失败用例、运行配置和日志。
+当前实现面向固定 xv6 的单核启动和文件系统路径，没有实现多队列、热插拔、在线扩容、请求取消、discard/write-zeroes、设备时序或多核 DMA 一致性。基础 shell 与文件读写已通过；本次 `usertests copyin` 在前置统计相关阶段等待超时，未报告用例结果，完整测试集尚未验证，详见 [长测记录](xv6-console.md#验收与日志)。扩大验证范围时应保留失败用例、运行配置和日志。
 
 后续测试当前暂缓，后台验收已停止；本文中的命令用于之后按需复现，不代表新增通过记录。项目文件与运行产物的组织方式见 [目录导读](project-structure.md)。
 

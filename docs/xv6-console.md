@@ -8,6 +8,8 @@
 - 入口 `_entry = 0x80000000`，RAM 为 `[0x80000000, 0x88000000)`（128 MiB），UART 为 `0x10000000`，CLINT 的 `mtimecmp`/`mtime` 为 `0x02004000`/`0x0200bff8`。
 - PLIC `0x0c000000` 已实现单 hart M/S context；VirtIO MMIO `0x10001000` 通过 IRQ 1 通知磁盘完成，镜像由 `--disk` 指定。
 
+仓库的 `programs/xv6/prebuilt/` 包含 `kernel.elf` 和 `fs.img`，由这份固定源码应用 [RV64IMA 补丁](../programs/xv6/rv64ima.patch) 后用 RISC-V GCC 13.2.0 构建。运行时使用可写的磁盘副本。目录中附有 xv6 的 [许可证](../programs/xv6/prebuilt/LICENSE)。
+
 ## 构建与 QEMU 对照
 
 需要 Git、Make、RISC-V GCC/binutils、宿主 GCC、Perl 和 QEMU；模拟器的构建依赖见 [README](../README.md#快速开始)。以下从本项目根目录执行，`out/` 下的第三方源码和产物不纳入版本控制。首次构建：
@@ -20,12 +22,20 @@ git -C out/xv6 apply ../../programs/xv6/rv64ima.patch
 make -C out/xv6 -j4 TOOLPREFIX=riscv64-unknown-elf- kernel/kernel fs.img
 ```
 
-已有相同提交且已应用当前完整补丁的 `out/xv6` 时，直接执行最后一条 `make` 命令即可。[构建补丁](../programs/xv6/rv64ima.patch)统一 ISA/ABI，并在 VirtIO 驱动中补充现代设备必需的 VERSION_1 高位特性协商，不修改文件系统、调度或内存布局。此目标包含 CSR 和 FENCE.I 扩展，`SFENCE.VMA` 是特权指令，不由这些编译选项消除。
+已有相同提交且已应用当前完整补丁的 `out/xv6` 时，直接执行最后一条 `make` 命令即可。[构建补丁](../programs/xv6/rv64ima.patch)统一 ISA/ABI、补充 VirtIO 的 VERSION_1 特性协商，并将冷启动的空闲页初始化缩减为建立空闲链表。此目标包含 CSR 和 FENCE.I 扩展，`SFENCE.VMA` 是特权指令，不由这些编译选项消除。
 
-从第 3～5 阶段升级时，若此前只应用了修改 Makefile 的早期补丁，可仅追加驱动部分，再重建内核：
+已应用 ISA 和 VirtIO 补丁的本地源码可以单独追加空闲页改动，再重建内核。
+
+```bash
+git -C out/xv6 apply --include='kernel/kalloc.c' ../../programs/xv6/rv64ima.patch
+make -C out/xv6 -j4 TOOLPREFIX=riscv64-unknown-elf- kernel/kernel
+```
+
+从第 3～5 阶段升级时，若此前只应用了修改 Makefile 的早期补丁，可追加驱动和空闲页部分。
 
 ```bash
 git -C out/xv6 apply --include='kernel/virtio.h' --include='kernel/virtio_disk.c' \
+  --include='kernel/kalloc.c' \
   ../../programs/xv6/rv64ima.patch
 make -C out/xv6 -j4 TOOLPREFIX=riscv64-unknown-elf- kernel/kernel fs.img
 ```
@@ -48,18 +58,19 @@ qemu-system-riscv64 -machine virt -bios none \
 
 ## 模拟器运行 shell（阶段 6）
 
-内核初始化 128 MiB RAM 中的空闲页并创建页表，需要接近十亿模拟周期，建议按 [CMake 模板](../README.md#构建)选择 RV64、Release 并关闭轨迹。以下复用 `build/`，会更新该目录原有的构建配置；需要保留原配置时统一替换为其他目录名。
+预编译内核以 128 MiB RAM 启动。空闲页登记的周期数和到 shell 的实测时间见 [冷启动优化](xv6-boot-optimization.md)。以下复用 `build/` 构建 RV64 Release 模拟器并关闭轨迹。需要保留原配置时，可统一替换为其他目录名。
 
 ```bash
 cmake -S . -B build -DRISCV_XLEN=64 -DENABLE_TRACE=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 mkdir -p out/xv6-run
-cp out/xv6/fs.img out/xv6-run/fs.img
-./build/sim out/xv6/kernel/kernel --disk out/xv6-run/fs.img \
+run_dir=$(mktemp -d out/xv6-run/session.XXXXXX)
+cp programs/xv6/prebuilt/fs.img "$run_dir/fs.img"
+./build/sim programs/xv6/prebuilt/kernel.elf --disk "$run_dir/fs.img" \
   --ram-size 134217728 --max-cycles 20000000000
 ```
 
-完成构建后，也可以运行仓库根目录的 `./xv6-run.sh` 启动。脚本每次都会从原始镜像重新复制运行磁盘。
+完成模拟器构建后，也可以运行 `./xv6-run.sh`。脚本每次从仓库镜像复制一份运行磁盘，并打印副本的路径。需要使用自行构建的 xv6 时，将上面的内核和源磁盘路径换成 `out/xv6/kernel/kernel` 和 `out/xv6/fs.img`。
 
 看到以下输出后再输入命令，启动耗时随宿主速度变化：
 
@@ -80,18 +91,13 @@ disk-ok
 
 这些命令在模拟器中已通过，涉及真实用户进程、系统调用、页表切换、磁盘完成中断和 UART 输入。Ctrl-C 受控退出并打印统计，退出码 130；正常 shell 会一直等待输入，达到周期上限时退出码为 3。`--stop-pc panic` 可用于启动诊断，但命中它只表示停止在 panic 入口。
 
-`--disk` 默认持久化写入指定文件，示例使用副本；重复执行 `cp` 会重新创建运行磁盘。xv6 正常启动使用可写磁盘，`--disk-readonly` 适合设备级只读验证。`--ram-size` 必须覆盖 xv6 的 128 MiB RAM，不能仅依赖 ELF 段大小。
+`--disk` 默认持久化写入指定文件。需要继续使用上一次的磁盘时，传入对应的副本路径。xv6 正常启动使用可写磁盘，`--disk-readonly` 适合设备级只读验证。`--ram-size` 必须覆盖 xv6 的 128 MiB RAM。
 
-## 自动验收与日志
+## 验收与日志
 
-日常 CTest 使用临时小磁盘，不需要下载 xv6。真实启动通过独立脚本验收：
+日常 CTest 使用临时小磁盘。按本页的启动命令使用磁盘副本进入 xv6 shell，再执行上文的基础检查和所需的 `usertests` 用例。此前的验收产物位于 `out/xv6-run/`，包括磁盘副本、控制台日志、运行统计和摘要。
 
-```bash
-python3 tools/xv6_smoke.py --sim build/sim
-python3 tools/xv6_smoke.py --sim build/sim --usertest copyin
-```
-
-脚本复制 `out/xv6/fs.img`，等待提示符后执行 shell 命令，完成后发送 SIGINT 并验证退出。产物集中于 `out/xv6-run/`：`fs.img`、`console.log`、`result.log`、`summary.json`。QEMU 对照产物为 `qemu-fs.img`、`qemu-console.log`、`qemu-result.log`、`qemu-summary.json`。这些本地文件不纳入版本控制。
+2026-12-03 验证仓库内的预编译包。RV64 Release 模拟器用临时磁盘副本启动到 shell，并通过 `echo`、`ls`、文件写入读回和 Ctrl-C 退出检查。验收前后仓库镜像的 SHA-256 相同。
 
 `usertests NAME` 运行指定用例；本版本的测试驱动在用例前后遍历空闲内存，耗时明显长于基本 shell 命令。完整 `usertests` 或 `usertests -q` 应另行运行并记录结果，定向用例通过不能代表全套通过。设备范围、错误语义和测试方法见 [VirtIO 块设备](virtio.md)。
 
@@ -99,7 +105,7 @@ python3 tools/xv6_smoke.py --sim build/sim --usertest copyin
 
 这次未通过记录保存在 `out/xv6-logs/copyin-timeout-console.log`、`copyin-timeout-result.log` 和 `copyin-timeout-summary.json`。基础 shell 验收与长测结果分别记录，`out/xv6-run/summary.json` 对应最近一次独立运行的范围。
 
-后续验收现按用户要求停止，未继续执行测试。最近一轮基础复验被主动中止，`out/xv6-run/summary.json` 记录 `interrupted by user`，不能视为该轮全部通过；此前已完成的基本命令和文件读写记录保留在上述长测日志中。诊断临时构建已清理，未据此更新任何通过结论。
+这轮长测之后的基础复验被主动中止，`out/xv6-run/summary.json` 记录 `interrupted by user`。此前已完成的基本命令和文件读写记录保留在上述长测日志中。
 
 补充运行反馈：`mkdir` 后已重新出现 `$`，随后执行 `ls` 没有输出。这条组合路径尚未复现定位，不能确定是执行缓慢、文件系统等待、中断或输出问题；当前没有修复结论，需要现场进程状态或退出统计继续调查。它不影响镜像内包含 `mkdir`、`ls` 程序这一事实，也不能由此前单独命令通过推断该组合路径正常。
 

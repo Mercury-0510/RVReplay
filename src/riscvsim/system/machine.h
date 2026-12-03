@@ -8,8 +8,7 @@ typedef struct SimMachineSetup {
     uint64_t base, entry;
     size_t count;
     CoreConfig config;
-    FILE *commit_trace;
-    int stage_trace;
+    struct TraceWriter *trace;
     uint64_t throttle; /* 0 = 全速运行；非 0 = 每秒推进的模拟周期数 */
 } SimMachineSetup;
 

@@ -1,7 +1,6 @@
-import importlib.util
-"""CSV 转换 CLI 与反汇编回归。"""
-import csv
-import json
+"""轨迹回放、反汇编和模拟器命令行回归。"""
+
+import gzip
 import struct
 from pathlib import Path
 import subprocess
@@ -13,7 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SIM = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / 'build/sim'
 XLEN = int(sys.argv.pop(1)) if len(sys.argv) > 1 else 64
 sys.path.insert(0, str(ROOT / 'tools'))
+import spike_compare as spike
 from disasm import disassemble
+from trace_codec import read_frames
 
 
 class ToolsTest(unittest.TestCase):
@@ -21,10 +22,6 @@ class ToolsTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        self.log = self.directory / 'trace.log'
-        self.log.write_text('cycle=1 IF pc=0x80000000 insn=0x00000013\n'
-                            'cycle=5 WB pc=0x80000000 insn=0x00000013\n'
-                            'clock = 5, retired = 1\n')
 
     def cli(self, tool, *args, code=0):
         result = subprocess.run([sys.executable, str(ROOT/'tools'/tool), *map(str,args)],
@@ -32,29 +29,36 @@ class ToolsTest(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
-    def test_csv(self):
-        output = self.directory / 'nested' / 'trace.csv'
-        self.cli('trace_csv.py', self.log, '-o', output)
-        with output.open(newline='') as stream:
-            rows = list(csv.reader(stream))
-        self.assertEqual(rows, [
-            ['cycle', 'stage', 'pc', 'insn'],
-            ['1', 'IF', '0x0000000080000000', '0x00000013'],
-            ['5', 'WB', '0x0000000080000000', '0x00000013'],
+    def test_disassemble_raw_image(self):
+        image = self.directory / 'raw.bin'
+        image.write_bytes(struct.pack('<II', 0x00000013, 0x00500093))
+        result = self.cli('disasm.py', image, '--xlen', '32', '--base', '0x90000000')
+        self.assertEqual(result.stdout.splitlines(), [
+            '0x90000000  00000013  addi x0, x0, 0',
+            '0x90000004  00500093  addi x1, x0, 5',
         ])
 
-    def test_invalid(self):
-        for text in ('', 'garbage\n', 'cycle=0 IF pc=0x0 insn=0x13\n',
-                     'cycle=1 IF pc=0x0 insn=0x13\n'*2,
-                     'cycle=1 IF pc=0x10000000000000000 insn=0x13\n',
-                     '{"cycle": 1, "stage": "IF", "pc": 0, "insn": 19}\n',
-                     'cycle,stage,pc,insn\n1,IF,0,19\n'):
-            with self.subTest(text=text):
-                self.log.write_text(text)
-                self.cli('trace_csv.py', self.log, '-o', self.directory/'out.csv', code=2)
+    def test_disassemble_elf(self):
+        result = self.cli('disasm.py', SIM_ELF)
+        self.assertEqual(result.stdout.splitlines()[0],
+                         f'0x{0x80000000:0{XLEN // 4}x}  00000217  auipc x4, 0x0')
+        malformed = self.directory / 'bad.elf'
+        malformed.write_bytes(b'\x7fELF')
+        self.cli('disasm.py', malformed, code=2)
 
-    def test_output_format(self):
-        self.cli('trace_csv.py', self.log, '-o', self.directory/'out.jsonl', code=2)
+    def test_read_events_keeps_cycle_order(self):
+        trace = self.directory / 'trace.rvt'
+        modes = bytearray(26)
+        # Event flags, WB state and WB exception, each in XOR mode.
+        modes[2], modes[16], modes[17] = 1, 1 << 6, 1 << 4
+        columns = bytes([0, 128, 32, 128, 32, 0, 5, 3, 0, 0, 3])
+        payload = b'RVT1' + bytes([XLEN, 3, 0]) + modes + columns + b'\0\0'
+        trace.write_bytes(gzip.compress(payload))
+        self.assertEqual([event['type'] for event in spike.read_events(trace)],
+                         ['commit', 'interrupt', 'trap'])
+        trace.write_bytes(trace.read_bytes()[:-4])
+        with self.assertRaisesRegex(ValueError, 'invalid RVT trace'):
+            spike.read_events(trace)
 
     def test_rv32_disassembly(self):
         self.assertEqual(disassemble(0x02011093, xlen=32), '.word 0x02011093')
@@ -82,6 +86,7 @@ class ToolsTest(unittest.TestCase):
             0x8330000f: 'fence.tso',
             0x0100000f: 'pause',
             0x73: 'ecall', 0x100073: 'ebreak',
+            0x30200073: 'mret', 0x10500073: 'wfi', 0x300160f3: 'csrrsi x1, 0x300, 2',
             0x12000073: 'sfence.vma x0, x0',
             0x12208073: 'sfence.vma x1, x2',
             0x120000f3: '.word 0x120000f3',
@@ -104,10 +109,6 @@ class ToolsTest(unittest.TestCase):
                                  f'{name}.w{suffix} x3, x2, (x1)')
 
 
-
-spec = importlib.util.spec_from_file_location('spike_compare', ROOT / 'tools/spike_compare.py')
-spike = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(spike)
 
 ELF = ROOT / 'programs/testcode/prebuilt/rv64/diff_smoke.elf'
 
@@ -296,10 +297,10 @@ class SimulatorTests(unittest.TestCase):
     def commits(self, words, code=0):
         if not self.trace_enabled:
             self.skipTest('ENABLE_TRACE=OFF')
-        output = self.directory / 'trace.jsonl'
-        self.run_sim(self.raw(words), '--trace-json', output,
+        output = self.directory / 'trace.rvt'
+        self.run_sim(self.raw(words), '--trace', output,
                      code=code)
-        return [json.loads(line) for line in output.read_text().splitlines()]
+        return spike.read_events(output)
 
     def test_prebuilt_and_stop_symbol(self):
         symbol = self.run_sim(SIM_ELF, '--stop-pc', '_start')
@@ -338,7 +339,7 @@ class SimulatorTests(unittest.TestCase):
             else:
                 alias.symlink_to(disk)
             self.assertIn('trace output must differ', self.run_sim(
-                SIM_ELF, '--disk', disk, '--trace-json', alias, code=2).stderr)
+                SIM_ELF, '--disk', disk, '--trace', alias, code=2).stderr)
             self.assertEqual(disk.read_bytes(), original)
         self.assertIn('disk must differ', self.run_sim(SIM_ELF, '--disk', SIM_ELF, code=2).stderr)
         disk.write_bytes(b'bad')
@@ -370,13 +371,13 @@ class SimulatorTests(unittest.TestCase):
         for name in ('csr', 'atomic', 'traps', 'privilege', 'interrupt'):
             with self.subTest(program=name):
                 image = ROOT / f'programs/testcode/prebuilt/rv{XLEN}/diff_{name}.elf'
-                output = self.directory / f'{name}.jsonl'
-                options = ['--trace-json', output] if self.trace_enabled else []
+                output = self.directory / f'{name}.rvt'
+                options = ['--trace', output] if self.trace_enabled else []
                 result = self.run_sim(image, '--stop-pc', 'test_done', *options)
                 self.assertIn('status=complete', result.stderr)
                 if not self.trace_enabled:
                     continue
-                events = [json.loads(line) for line in output.read_text().splitlines()]
+                events = spike.read_events(output)
                 self.assertEqual((events[-1]['rd'], int(events[-1]['wdata'], 0)), (31, 1))
                 self.assertEqual(sum(e['type'] == 'trap' for e in events),
                                  {'traps': 5, 'privilege': 3}.get(name, 0))
@@ -391,29 +392,43 @@ class SimulatorTests(unittest.TestCase):
                     self.assertEqual(sum(bool(e['mem_wmask']) for e in atomics), 20 if XLEN == 64 else 10)
                     sc = [e for e in atomics if int(e['insn'], 0) >> 27 == 3]
                     self.assertEqual([int(e['wdata'], 0) for e in sc], [0, 1] * (2 if XLEN == 64 else 1))
+                if name == 'privilege':
+                    self.assertTrue(any(
+                        e['type'] == 'commit' and e['priv'] != frame['priv']
+                        for frame in read_frames(output) for e in frame['events']
+                    ))
                 if name == 'interrupt':
                     interrupt = next(e for e in events if e['type'] == 'interrupt')
                     self.assertEqual(interrupt['cause'], (1 << (XLEN - 1)) | 7)
                     self.assertEqual((int(interrupt['insn'], 0), interrupt['wen'], interrupt['mem_wmask']), (0, 0, 0))
+                    self.assertEqual(int(interrupt['cause_hex'], 16), interrupt['cause'])
+                    frames = read_frames(output)
+                    entry = next(frame for frame in frames if interrupt in frame['events'])
+                    self.assertEqual(entry['control']['flush'], 'WB')
+                    status = entry['control']['csr']
+                    self.assertEqual(int(status['mcause'], 16), interrupt['cause'])
+                    self.assertEqual(int(status['mepc'], 16), int(interrupt['pc'], 16))
+                    self.assertTrue(int(status['mip'], 16) & (1 << 7))
+                    self.assertTrue(int(entry['control']['irq_lines'], 16) & (1 << 7))
 
     def test_sv39_program(self):
         if XLEN != 64:
             self.skipTest('Sv39 requires RV64')
         image = ROOT / 'programs/testcode/prebuilt/rv64/diff_sv39.elf'
-        output = self.directory / 'sv39.jsonl'
-        options = ['--trace-json', output] if self.trace_enabled else []
+        output = self.directory / 'sv39.rvt'
+        options = ['--trace', output] if self.trace_enabled else []
         result = self.run_sim(image, '--stop-pc', 'test_done', *options)
         self.assertIn('priv=1 satp=0x8', result.stderr)
         if self.trace_enabled:
-            events = [json.loads(line) for line in output.read_text().splitlines()]
+            events = spike.read_events(output)
             self.assertEqual([(e['priv'], e['cause']) for e in events if e['trap']], [(0, 8), (1, 13)])
             self.assertTrue(any(e['priv'] == 0 and int(e['pc'], 0) == 0x40000000 for e in events))
             self.assertEqual((events[-1]['rd'], int(events[-1]['wdata'], 0)), (31, 1))
 
     def test_kernel_interrupt_program(self):
         image = ROOT / f'programs/testcode/prebuilt/rv{XLEN}/kernel_interrupt.elf'
-        output = self.directory / 'kernel-interrupt.jsonl'
-        options = ['--trace-json', str(output)] if self.trace_enabled else []
+        output = self.directory / 'kernel-interrupt.rvt'
+        options = ['--trace', str(output)] if self.trace_enabled else []
         result = subprocess.run([str(SIM), str(image), '--stop-pc', 'test_done',
                                  '--max-cycles', '100000', *options],
                                 input='Hi\n', capture_output=True, text=True, timeout=10)
@@ -421,7 +436,7 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(result.stdout, 'Hi\n')
         self.assertIn('priv=1 satp=0x0', result.stderr)
         if self.trace_enabled:
-            events = [json.loads(line) for line in output.read_text().splitlines()]
+            events = spike.read_events(output)
             self.assertFalse(any(e['type'] == 'trap' for e in events))
             interrupts = [e for e in events if e['type'] == 'interrupt']
             counts = {code: sum(e['cause'] == (1 << (XLEN - 1)) | code for e in interrupts)
@@ -453,18 +468,60 @@ class SimulatorTests(unittest.TestCase):
         self.assertIn('retired=1 status=complete' if XLEN==64 else 'invalid --base', self.run_sim(image,
             '--base', '0x1234567800000000', '--stop-pc', '0x1234567800000000', code=0 if XLEN==64 else 2).stderr)
 
-    def test_trace_alias_and_disabled_options(self):
+    def test_trace_alias_and_disabled_option(self):
         image = self.raw([0x00100013])
         original = image.read_bytes()
-        alias = self.directory / 'alias.json'
+        alias = self.directory / 'alias.rvt'
         alias.symlink_to(image)
-        self.assertIn('must differ', self.run_sim(image, '--trace-json', alias, code=2).stderr)
+        self.assertIn('must differ', self.run_sim(image, '--trace', alias, code=2).stderr)
         self.assertEqual(image.read_bytes(), original)
         if not self.trace_enabled:
-            output = self.directory / 'never.json'
-            for options in [('--stage-trace',), ('--trace-json', output)]:
-                self.assertIn('ENABLE_TRACE=ON', self.run_sim(image, *options, code=2).stderr)
+            output = self.directory / 'never.rvt'
+            self.assertIn('ENABLE_TRACE=ON', self.run_sim(image, '--trace', output, code=2).stderr)
             self.assertFalse(output.exists())
+
+    def test_cycle_trace(self):
+        if not self.trace_enabled:
+            self.skipTest('ENABLE_TRACE=OFF')
+        cycles = self.directory / 'cycles.rvt'
+        result = self.run_sim(SIM_ELF, '--stop-pc', 'test_done', '--trace', cycles)
+        frames = list(read_frames(cycles))
+        self.assertIn(f'clock={len(frames)} retired=33', result.stderr)
+        self.assertEqual([frame['cycle'] for frame in frames], list(range(1, len(frames) + 1)))
+        self.assertEqual(frames[0]['xlen'], XLEN)
+
+        stalls = [frame for frame in frames if (frame['stages']['ID'] or {}).get('state') == 'waiting']
+        self.assertTrue(stalls)
+        self.assertTrue(all(frame['stages']['IF'] is None for frame in stalls))
+        self.assertTrue(all(frame['control']['stall'] == 'ID' for frame in stalls))
+        for frame in frames:
+            if (frame['stages']['EX'] or {}).get('state') == 'waiting':
+                self.assertIsNone(frame['stages']['IF'])
+                self.assertGreater(frame['stages']['EX']['ex_cycles_left'], 0)
+                self.assertEqual(frame['control']['stall'], 'EX')
+        branch = next(frame for frame in frames if frame['redirect'] == 'EX')
+        self.assertEqual(branch['control']['flush'], 'EX')
+        self.assertEqual(branch['stages']['ID']['state'], 'flushed')
+        self.assertEqual(frames[branch['cycle']]['stages']['IF']['pc'], branch['next_pc'])
+
+        events = spike.read_events(cycles)
+        self.assertEqual(len(events), 33)
+        for frame in frames:
+            if frame['events']:
+                self.assertEqual(frame['stages']['WB']['state'], 'retired')
+                self.assertEqual(frame['retired'], frame['events'][0]['seq'])
+
+    def test_trace_block_boundary(self):
+        if not self.trace_enabled:
+            self.skipTest('ENABLE_TRACE=OFF')
+        output = self.directory / 'blocks.rvt'
+        result = self.run_sim(self.raw([0x0000006f]), '--max-cycles', 4101, '--trace', output, code=3)
+        frames = list(read_frames(output))
+        self.assertEqual([frame['cycle'] for frame in frames], list(range(1, 4102)))
+        self.assertIn(f"clock=4101 retired={frames[-1]['retired']}", result.stderr)
+        events = [event for frame in frames[4095:] for event in frame['events']]
+        self.assertTrue(events)
+        self.assertTrue(all(int(event['pc'], 0) == 0x80000000 for event in events))
 
     def test_commit_fields_and_zero_register(self):
         words = [0x00500093, 0x00700113, 0x002081b3, 0x00100013]
@@ -514,20 +571,20 @@ class SimulatorTests(unittest.TestCase):
     def test_mmio_commit_order(self):
         if not self.trace_enabled:
             self.skipTest('ENABLE_TRACE=OFF')
-        output = self.directory / 'trace.jsonl'
+        output = self.directory / 'trace.rvt'
         # Faulting load prevents younger UART reads and writes from taking effect.
         for access in (0x00024103, 0x00020023):
             result = self.run_sim(self.raw([0x10000237, 0x00002083, access]),
-                                  '--trace-json', output, code=1)
+                                  '--trace', output, code=1)
             self.assertIn('device_reads=0 device_writes=0', result.stderr)
-            events = [json.loads(line) for line in output.read_text().splitlines()]
+            events = spike.read_events(output)
             self.assertEqual(events[-1]['type'], 'trap')
         words = [0x10000237, 0x02a00093, 0x00120023, 0x00524103,
                  0x00000463, 0x00020023, 0x00000013]
-        result = self.run_sim(self.raw(words), '--trace-json', output)
+        result = self.run_sim(self.raw(words), '--trace', output)
         self.assertIn('device_reads=1 device_writes=1', result.stderr)
         self.assertEqual(result.stdout, '*')
-        events = [json.loads(line) for line in output.read_text().splitlines()]
+        events = spike.read_events(output)
         self.assertEqual(int(events[3]['wdata'], 0), 0x60)
         self.assertNotIn(0x80000014, [int(e['pc'], 0) for e in events])
 

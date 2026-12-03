@@ -1,13 +1,11 @@
 #include "core_internal.h"
 #include "csr.h"
 #include "mmu.h"
-#include "../utils/trace.h"
 
 void in_core_memory(INCore *core)
 {
     if (!core->memory.has_data)
         return;
-    trace_stage(core, "MEM", core->memory);
     if (!core->memory.latch.exception &&
         (core->memory.latch.insn & OPCODE_MASK) == OPCODE_AMO)
     {
