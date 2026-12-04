@@ -64,6 +64,8 @@ ctest --test-dir build --output-on-failure
 
 ### 查看流水轨迹
 
+[在 GitHub Pages 打开回放页](https://mercury-0510.github.io/riscv-sim/)
+
 普通运行省略 `--trace`。需要观察 CPU 时，用默认的 RV64、`ENABLE_TRACE=ON` 构建，并采集一份 RVT 无损压缩逐拍轨迹。
 
 ```bash
