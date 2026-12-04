@@ -10,7 +10,7 @@ import sys
 
 def load_instructions():
     # A JSON table inside a classic script can also load from file:// in the viewer.
-    source = Path(__file__).with_name('riscv_disasm.js').read_text(encoding='utf-8')
+    source = (Path(__file__).parent / 'lib' / 'riscv_disasm.js').read_text(encoding='utf-8')
     table, _ = json.JSONDecoder().raw_decode(source.split('const instructionTable = ', 1)[1])
     by_opcode = {}
     for name, mask, match, operands, width in table:

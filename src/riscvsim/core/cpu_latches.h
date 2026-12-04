@@ -13,9 +13,13 @@ typedef enum AtomicPhase
 typedef struct InsnLatch
 {
     uint64_t pc;
+    uint64_t predicted_pc;
     uint32_t insn;
+    int branch_taken;
     uint64_t rs1_value;
     uint64_t rs2_value;
+    int rs1_from_wb;
+    int rs2_from_wb;
     uint64_t imm;
     uint64_t result;
     uint64_t mem_addr;
@@ -31,6 +35,8 @@ typedef struct InsnLatch
     int exception; /* cause + 1; zero means no exception. */
     uint64_t tval;
     uint32_t csr_addr;
+    uint8_t prediction_counter; /* History read in IF, carried to EX for tracing. */
+    uint8_t counter_before, counter_after; /* WB training of the same history entry. */
 } InsnLatch;
 
 typedef struct CPUStage

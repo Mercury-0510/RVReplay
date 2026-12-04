@@ -1,6 +1,7 @@
 #include "core_internal.h"
 #include "csr.h"
 #include "mmu.h"
+#include "../utils/trace.h"
 
 void in_core_fetch(INCore *core)
 {
@@ -54,7 +55,16 @@ void in_core_fetch(INCore *core)
         }
         core->fetch_index++;
     }
-    core->fetch_pc = rv_word(pc + 4);
+    l->predicted_pc = rv_word(pc + 4);
+    if (core->config.branch_prediction != BRANCH_PREDICT_NONE && !l->exception)
+        l->predicted_pc = branch_predict_next(&core->predictor, core->config.branch_prediction,
+                                              pc, l->insn);
+#if ENABLE_TRACE
+    if (core->trace && !l->exception && branch_predict_uses_history(core->config.branch_prediction) &&
+        (l->insn & OPCODE_MASK) == OPCODE_BRANCH && rv_valid_branch_funct3((l->insn >> 12) & 7))
+        l->prediction_counter = branch_predict_counter(&core->predictor, pc);
+#endif
+    core->fetch_pc = l->predicted_pc;
     core->next_decode = core->fetch;
     core->fetch = (CPUStage){0};
 }

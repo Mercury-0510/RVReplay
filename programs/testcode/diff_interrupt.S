@@ -1,7 +1,7 @@
 #include "diff_common.h"
 .section .text.init
-.globl _start
-_start:
+.globl test_interrupt
+test_interrupt:
     csrw mstatus, zero
     lla t0, handler
     csrw mtvec, t0
@@ -47,4 +47,8 @@ handler:
     addi s1, s1, 1
     mret
 passed:
-    finish
+#if __riscv_xlen == 64
+    finish_case test_interrupt_done, test_sv39
+#else
+    finish_case test_interrupt_done, test_done
+#endif

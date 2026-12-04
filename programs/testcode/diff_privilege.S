@@ -1,7 +1,7 @@
 #include "diff_common.h"
 .section .text.init
-.globl _start
-_start:
+.globl test_privilege
+test_privilege:
     lla t0, machine_handler
     csrw mtvec, t0
     lla t0, supervisor_handler
@@ -77,4 +77,4 @@ machine_handler:
     bne a3, t0, fail
     li t0, 1
     bne s0, t0, fail
-    finish
+    finish_case test_privilege_done, test_interrupt

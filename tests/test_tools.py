@@ -9,12 +9,14 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SIM = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / 'build/sim'
+SIM = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / 'build/simulator'
 XLEN = int(sys.argv.pop(1)) if len(sys.argv) > 1 else 64
+PREBUILT = ROOT / 'programs/testcode/prebuilt'
+SIM_ELF = PREBUILT / f'rv{XLEN}/riscv_tests.elf'
 sys.path.insert(0, str(ROOT / 'tools'))
 import spike_compare as spike
 from disasm import disassemble
-from trace_codec import read_frames
+from lib.rvt_reader import read_frames
 
 
 class ToolsTest(unittest.TestCase):
@@ -40,8 +42,8 @@ class ToolsTest(unittest.TestCase):
 
     def test_disassemble_elf(self):
         result = self.cli('disasm.py', SIM_ELF)
-        self.assertEqual(result.stdout.splitlines()[0],
-                         f'0x{0x80000000:0{XLEN // 4}x}  00000217  auipc x4, 0x0')
+        self.assertRegex(result.stdout.splitlines()[0],
+                         rf'^0x{0x80000000:0{XLEN // 4}x}  [0-9a-f]{{8}}  auipc x4, 0x[0-9a-f]+$')
         malformed = self.directory / 'bad.elf'
         malformed.write_bytes(b'\x7fELF')
         self.cli('disasm.py', malformed, code=2)
@@ -110,18 +112,19 @@ class ToolsTest(unittest.TestCase):
 
 
 
-ELF = ROOT / 'programs/testcode/prebuilt/rv64/diff_smoke.elf'
+ELF = PREBUILT / 'rv64/riscv_tests.elf'
 
 
 class ElfSymbolTests(unittest.TestCase):
     def test_rv32_symbols(self):
-        symbols = spike.read_symbols(ROOT / 'programs/testcode/prebuilt/rv32/diff_smoke.elf')
-        self.assertEqual(symbols['test_done'], 0x8000007c)
+        symbols = spike.read_symbols(PREBUILT / 'rv32/riscv_tests.elf')
+        self.assertEqual(symbols['_start'], 0x80000000)
+        self.assertLess(symbols['test_interrupt_done'], symbols['test_done'])
 
     def test_symbols_match_the_linked_image(self):
         symbols = spike.read_symbols(ELF)
         self.assertEqual(symbols['_start'], 0x80000000)
-        self.assertEqual(symbols['test_done'], 0x8000007c)
+        self.assertLess(symbols['test_sv39_done'], symbols['test_done'])
         self.assertEqual(symbols['tohost'], 0x80001000)
         self.assertEqual(symbols['fromhost'], 0x80001008)
 
@@ -272,7 +275,14 @@ class SpikeTraceTests(unittest.TestCase):
 
 
 
-SIM_ELF = ROOT / ('programs/testcode/prebuilt/rv32/diff_smoke.elf' if XLEN==32 else 'programs/testcode/prebuilt/rv64/diff_smoke.elf')
+def guest_case_frames(frames, symbols, name):
+    def retires_at(frame, pc):
+        stage = frame['stages']['WB']
+        return stage and stage['state'] == 'retired' and int(stage['pc'], 0) == pc
+
+    first = next(i for i, frame in enumerate(frames) if retires_at(frame, symbols[f'test_{name}']))
+    last = next(i for i in range(first, len(frames)) if retires_at(frames[i], symbols[f'test_{name}_done']))
+    return frames[first:last + 1]
 
 
 class SimulatorTests(unittest.TestCase):
@@ -307,9 +317,26 @@ class SimulatorTests(unittest.TestCase):
         numeric = self.run_sim(SIM_ELF, '--stop-pc', '0x80000000')
         self.assertEqual(symbol.stderr, numeric.stderr)
         self.assertIn('retired=1 status=complete', symbol.stderr)
-        self.assertIn('retired=33 status=complete',
-                      self.run_sim(SIM_ELF, '--stop-pc', 'test_done').stderr)
+        self.assertIn('status=complete', self.run_sim(SIM_ELF, '--stop-pc', 'test_done').stderr)
         self.assertIn('status=timeout', self.run_sim(SIM_ELF, '--max-cycles', 3, code=3).stderr)
+
+    def test_branch_predictor(self):
+        args = ['--stop-pc', 'test_smoke_done']
+        default_fields = dict(field.split('=', 1) for field in self.run_sim(SIM_ELF, *args).stderr.split())
+        self.assertEqual(default_fields['data_stalls'], '1')
+        self.assertGreater(int(default_fields['forwarded_operands']), 0)
+        for mode, misses in (('none', 2), ('static', 1), ('1bit', 2), ('2bit', 3)):
+            with self.subTest(mode=mode):
+                options = [*args, '--branch-predictor', mode]
+                fields = dict(field.split('=', 1) for field in
+                              self.run_sim(SIM_ELF, *options).stderr.split())
+                if mode == '2bit':
+                    self.assertEqual(fields, default_fields)
+                self.assertEqual(fields['retired'], default_fields['retired'])
+                self.assertEqual(fields['branches'], default_fields['branches'])
+                self.assertEqual(int(fields['branch_misses']), misses)
+        self.assertIn('invalid --branch-predictor', self.run_sim(
+            SIM_ELF, '--branch-predictor', 'unknown', code=2).stderr)
 
     def test_uart_echo(self):
         image = ROOT / f'programs/testcode/prebuilt/rv{XLEN}/uart16550_echo.elf'
@@ -350,8 +377,10 @@ class SimulatorTests(unittest.TestCase):
         import select
         image = self.raw([0x100000b7, 0x02100113, 0x00208023, 0x0000006f])
         for number in (signal.SIGINT, signal.SIGTERM):
+            trace = self.directory / f'interrupted-{number}.rvt'
+            options = ['--trace', str(trace)] if self.trace_enabled else []
             process = subprocess.Popen([str(SIM), str(image), '--max-cycles', '1000000000',
-                                        '--throttle', '1000'], stdin=subprocess.PIPE,
+                                        '--throttle', '1000', *options], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 # Guest output proves startup and handler installation, without a timing sleep.
@@ -362,28 +391,34 @@ class SimulatorTests(unittest.TestCase):
                 self.assertEqual(process.returncode, 128 + number, errors)
                 self.assertEqual(output, '')
                 self.assertIn('status=interrupted', errors)
+                if self.trace_enabled:
+                    frames = list(read_frames(trace))
+                    self.assertTrue(frames)
+                    self.assertIn(f'clock={len(frames)} ', errors)
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.communicate(timeout=10)
 
     def test_extended_differential_programs(self):
+        output = self.directory / 'riscv-tests.rvt'
+        options = ['--trace', output] if self.trace_enabled else []
+        result = self.run_sim(SIM_ELF, '--stop-pc', 'test_done', *options)
+        self.assertIn('status=complete', result.stderr)
+        if not self.trace_enabled:
+            return
+        frames = list(read_frames(output))
+        symbols = spike.read_symbols(SIM_ELF)
         for name in ('csr', 'atomic', 'traps', 'privilege', 'interrupt'):
             with self.subTest(program=name):
-                image = ROOT / f'programs/testcode/prebuilt/rv{XLEN}/diff_{name}.elf'
-                output = self.directory / f'{name}.rvt'
-                options = ['--trace', output] if self.trace_enabled else []
-                result = self.run_sim(image, '--stop-pc', 'test_done', *options)
-                self.assertIn('status=complete', result.stderr)
-                if not self.trace_enabled:
-                    continue
-                events = spike.read_events(output)
+                case = guest_case_frames(frames, symbols, name)
+                events = [event for frame in case for event in frame['events']]
                 self.assertEqual((events[-1]['rd'], int(events[-1]['wdata'], 0)), (31, 1))
                 self.assertEqual(sum(e['type'] == 'trap' for e in events),
                                  {'traps': 5, 'privilege': 3}.get(name, 0))
                 self.assertEqual(sum(e['type'] == 'interrupt' for e in events), int(name == 'interrupt'))
                 self.assertEqual({e['priv'] for e in events}, {0, 1, 3} if name == 'privilege' else {3})
-                retired = 0
+                retired = events[0]['seq'] - 1
                 for event in events:
                     retired += event['type'] == 'commit'
                     self.assertEqual(event['seq'], retired)
@@ -395,15 +430,14 @@ class SimulatorTests(unittest.TestCase):
                 if name == 'privilege':
                     self.assertTrue(any(
                         e['type'] == 'commit' and e['priv'] != frame['priv']
-                        for frame in read_frames(output) for e in frame['events']
+                        for frame in case for e in frame['events']
                     ))
                 if name == 'interrupt':
                     interrupt = next(e for e in events if e['type'] == 'interrupt')
                     self.assertEqual(interrupt['cause'], (1 << (XLEN - 1)) | 7)
                     self.assertEqual((int(interrupt['insn'], 0), interrupt['wen'], interrupt['mem_wmask']), (0, 0, 0))
                     self.assertEqual(int(interrupt['cause_hex'], 16), interrupt['cause'])
-                    frames = read_frames(output)
-                    entry = next(frame for frame in frames if interrupt in frame['events'])
+                    entry = next(frame for frame in case if interrupt in frame['events'])
                     self.assertEqual(entry['control']['flush'], 'WB')
                     status = entry['control']['csr']
                     self.assertEqual(int(status['mcause'], 16), interrupt['cause'])
@@ -414,13 +448,13 @@ class SimulatorTests(unittest.TestCase):
     def test_sv39_program(self):
         if XLEN != 64:
             self.skipTest('Sv39 requires RV64')
-        image = ROOT / 'programs/testcode/prebuilt/rv64/diff_sv39.elf'
         output = self.directory / 'sv39.rvt'
         options = ['--trace', output] if self.trace_enabled else []
-        result = self.run_sim(image, '--stop-pc', 'test_done', *options)
+        result = self.run_sim(SIM_ELF, '--stop-pc', 'test_done', *options)
         self.assertIn('priv=1 satp=0x8', result.stderr)
         if self.trace_enabled:
-            events = spike.read_events(output)
+            case = guest_case_frames(list(read_frames(output)), spike.read_symbols(SIM_ELF), 'sv39')
+            events = [event for frame in case for event in frame['events']]
             self.assertEqual([(e['priv'], e['cause']) for e in events if e['trap']], [(0, 8), (1, 13)])
             self.assertTrue(any(e['priv'] == 0 and int(e['pc'], 0) == 0x40000000 for e in events))
             self.assertEqual((events[-1]['rd'], int(events[-1]['wdata'], 0)), (31, 1))
@@ -484,11 +518,12 @@ class SimulatorTests(unittest.TestCase):
         if not self.trace_enabled:
             self.skipTest('ENABLE_TRACE=OFF')
         cycles = self.directory / 'cycles.rvt'
-        result = self.run_sim(SIM_ELF, '--stop-pc', 'test_done', '--trace', cycles)
+        result = self.run_sim(SIM_ELF, '--stop-pc', 'test_smoke_done', '--trace', cycles)
         frames = list(read_frames(cycles))
-        self.assertIn(f'clock={len(frames)} retired=33', result.stderr)
+        self.assertIn(f'clock={len(frames)} retired=34', result.stderr)
         self.assertEqual([frame['cycle'] for frame in frames], list(range(1, len(frames) + 1)))
         self.assertEqual(frames[0]['xlen'], XLEN)
+        self.assertEqual(frames[0]['branch_prediction'], '2bit')
 
         stalls = [frame for frame in frames if (frame['stages']['ID'] or {}).get('state') == 'waiting']
         self.assertTrue(stalls)
@@ -505,7 +540,7 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(frames[branch['cycle']]['stages']['IF']['pc'], branch['next_pc'])
 
         events = spike.read_events(cycles)
-        self.assertEqual(len(events), 33)
+        self.assertEqual(len(events), 34)
         for frame in frames:
             if frame['events']:
                 self.assertEqual(frame['stages']['WB']['state'], 'retired')
@@ -522,6 +557,51 @@ class SimulatorTests(unittest.TestCase):
         events = [event for frame in frames[4095:] for event in frame['events']]
         self.assertTrue(events)
         self.assertTrue(all(int(event['pc'], 0) == 0x80000000 for event in events))
+
+    def test_branch_prediction_trace(self):
+        if not self.trace_enabled:
+            self.skipTest('ENABLE_TRACE=OFF')
+        image = self.raw([
+            0x00500093,  # addi x1, x0, 5
+            0xfff08093,  # addi x1, x1, -1
+            0xfe009ee3,  # bne x1, x0, -4
+            0x00000197,  # auipc x3, 0
+            0x00c18067,  # jalr x0, 12(x3)
+            0xffffffff,  # skipped by JALR
+            0x00100113,  # addi x2, x0, 1
+        ])
+        updates = {
+            'none': [(None, None)] * 5,
+            'static': [(None, None)] * 5,
+            '1bit': [(0, 1), (1, 1), (1, 1), (1, 1), (1, 0)],
+            '2bit': [(0, 1), (1, 2), (2, 3), (3, 3), (3, 2)],
+        }
+        for mode, transitions in updates.items():
+            with self.subTest(mode=mode):
+                output = self.directory / f'{mode}.rvt'
+                result = self.run_sim(image, '--branch-predictor', mode, '--trace', output)
+                frames = list(read_frames(output))
+                self.assertEqual(frames[0]['branch_prediction'], mode)
+                events = [frame.get('branch') or {} for frame in frames]
+                fetches = [event['fetch'] for event in events if event.get('fetch')]
+                resolves = [event['resolve'] for event in events if event.get('resolve')]
+                retired = [event['retire'] for event in events if event.get('retire')]
+                branch_ex = [event for event in resolves if event['kind'] == 'branch']
+                self.assertEqual([event['kind'] for event in resolves], ['branch'] * 5 + ['jalr'])
+                self.assertEqual([event['taken'] for event in branch_ex], [True] * 4 + [False])
+                self.assertEqual([int(event['actual'], 0) for event in branch_ex],
+                                 [0x80000004] * 4 + [0x8000000c])
+                self.assertTrue(all(event['miss'] == (event['predicted'] != event['actual'])
+                                    for event in resolves))
+                self.assertEqual(int(resolves[-1]['actual'], 0), 0x80000018)
+                self.assertEqual([event['miss'] for event in retired],
+                                 [event['miss'] for event in branch_ex])
+                self.assertEqual([(event['from'], event['to']) for event in retired], transitions)
+                first_branch = next(event for event in fetches if event['kind'] == 'branch')
+                first_counter = 0 if mode in ('1bit', '2bit') else None
+                self.assertEqual(first_branch['counter'], first_counter)
+                self.assertEqual(branch_ex[0]['counter'], first_counter)
+                self.assertIn(f"branches=5 branch_misses={sum(e['miss'] for e in retired)}", result.stderr)
 
     def test_commit_fields_and_zero_register(self):
         words = [0x00500093, 0x00700113, 0x002081b3, 0x00100013]

@@ -13,7 +13,9 @@ typedef struct TraceWriter TraceWriter;
 #endif
 
 #if ENABLE_TRACE
-TraceWriter *trace_open(const char *path);
+#include "../core/branch_predictor.h"
+
+TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction);
 int trace_failed(const TraceWriter *trace);
 int trace_close(TraceWriter *trace);
 void trace_cycle(const struct INCore *core, uint64_t fetch_pc, unsigned priv,

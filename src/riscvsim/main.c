@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +27,8 @@ static volatile sig_atomic_t stop_signal;
 
 static void request_stop(int signal_number)
 {
-    stop_signal = signal_number;
+    if (!stop_signal)
+        stop_signal = signal_number;
 }
 
 enum
@@ -203,7 +208,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
 {
     TraceWriter *out = NULL;
 #if ENABLE_TRACE
-    out = cfg->trace ? trace_open(cfg->trace) : NULL;
+    out = cfg->trace ? trace_open(cfg->trace, cfg->branch_prediction) : NULL;
     if (cfg->trace && !out)
     {
         perror(cfg->trace);
@@ -213,6 +218,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
 
     sim_uart_attach(&memory->uart, 0, stdout);
     config.unrestricted_fetch = image->is_elf;
+    config.branch_prediction = cfg->branch_prediction;
     SimMachine machine;
     sim_machine_init(&machine, memory, &(SimMachineSetup){
         .count = image->count,
@@ -223,8 +229,14 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         .throttle = cfg->throttle,
     });
     stop_signal = 0;
-    void (*old_int)(int) = signal(SIGINT, request_stop);
-    void (*old_term)(int) = signal(SIGTERM, request_stop);
+    struct sigaction action = {.sa_handler = request_stop, .sa_flags = SA_RESTART};
+    /* Either stop signal may arrive while the first one is being recorded. */
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGINT);
+    sigaddset(&action.sa_mask, SIGTERM);
+    struct sigaction old_int, old_term;
+    const int restore_int = sigaction(SIGINT, &action, &old_int) == 0;
+    const int restore_term = sigaction(SIGTERM, &action, &old_term) == 0;
     SimMachineResult result = SIM_MACHINE_TIMEOUT;
     for (uint64_t remaining = cfg->cycles; remaining && !stop_signal;)
     {
@@ -238,24 +250,26 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
         if (result != SIM_MACHINE_TIMEOUT)
             break;
     }
-    if (old_int != SIG_ERR) signal(SIGINT, old_int);
-    if (old_term != SIG_ERR) signal(SIGTERM, old_term);
     int status = result == SIM_MACHINE_TRAP ? STATUS_TRAP
                : result == SIM_MACHINE_COMPLETE ? STATUS_DONE : STATUS_TIMEOUT;
 
+    const CoreStats *stats = &machine.core.stats;
     fprintf(stderr, "clock=%" PRIu64 " retired=%" PRIu64
         " status=%s reads=%" PRIu64 " writes=%" PRIu64
         " device_reads=%" PRIu64 " device_writes=%" PRIu64
         " priv=%u satp=0x%" PRIx64
-        " disk_reads=%" PRIu64 " disk_writes=%" PRIu64 " disk_errors=%" PRIu64 "\n",
-        machine.cpu.clock, machine.core.stats.retired,
+        " disk_reads=%" PRIu64 " disk_writes=%" PRIu64 " disk_errors=%" PRIu64
+        " data_stalls=%" PRIu64 " forwarded_operands=%" PRIu64 " ex_flushes=%" PRIu64
+        " branches=%" PRIu64 " branch_misses=%" PRIu64 "\n",
+        machine.cpu.clock, stats->retired,
         stop_signal ? "interrupted" : result == SIM_MACHINE_TRAP ? "trap" :
         status == STATUS_DONE ? "complete" : "timeout",
         memory->reads, memory->writes, memory->device_reads, memory->device_writes,
         machine.cpu.priv, machine.cpu.csr[CSR_SATP],
-        memory->disk.reads, memory->disk.writes, memory->disk.errors);
+        memory->disk.reads, memory->disk.writes, memory->disk.errors,
+        stats->stalls, stats->forwarded_operands, stats->flushes,
+        stats->conditional_branches, stats->branch_mispredictions);
 
-    if (stop_signal) status = 128 + stop_signal;
     if (sim_virtio_close(&memory->disk) || memory->disk.failed)
     {
         fputs("disk backend I/O failed\n", stderr);
@@ -274,6 +288,11 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
     }
 #endif
 
+    if (stop_signal && status != STATUS_CONFIG)
+        status = 128 + stop_signal;
+    /* Keep the handlers active until the disk and gzip stream are closed. */
+    if (restore_int) sigaction(SIGINT, &old_int, NULL);
+    if (restore_term) sigaction(SIGTERM, &old_term, NULL);
     return status;
 }
 

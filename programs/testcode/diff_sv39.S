@@ -12,8 +12,8 @@
 .equ USER_VA,     0x40000000
 
 .section .text.init
-.globl _start
-_start:
+.globl test_sv39
+test_sv39:
     csrw mstatus, zero
     li t0, -1
     srli t0, t0, 2
@@ -140,4 +140,4 @@ page_handler:
     ld t1, 0(t0)
     li t2, 12
     bne t1, t2, fail
-    finish
+    finish_case test_sv39_done, test_done

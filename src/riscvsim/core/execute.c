@@ -1,4 +1,5 @@
 #include "core_internal.h"
+#include "cpu_state.h"
 
 static int signed_less(uint64_t a, uint64_t b)
 {
@@ -43,8 +44,14 @@ void in_core_execute(INCore *core)
     if (l->exception)
         return;
 
+    if (l->rs1_from_wb)
+        l->rs1_value = rv_word(core->simcpu->regs[l->rs1]);
+    if (l->rs2_from_wb)
+        l->rs2_value = rv_word(core->simcpu->regs[l->rs2]);
+    l->rs1_from_wb = l->rs2_from_wb = 0;
+
     unsigned op = l->insn & OPCODE_MASK, f3 = (l->insn >> 12) & 7;
-    uint64_t a = l->rs1_value, b = l->rs2_value, target = 0;
+    uint64_t a = l->rs1_value, b = l->rs2_value;
     int jump = 0;
     switch (op)
     {
@@ -64,8 +71,6 @@ void in_core_execute(INCore *core)
     case OPCODE_JAL:
     case OPCODE_JALR:
         l->result = l->pc + 4;
-
-        target = op == OPCODE_JAL ? l->pc + l->imm : (a + l->imm) & ~UINT64_C(1);
         jump = 1;
         break;
     case OPCODE_BRANCH:
@@ -90,7 +95,6 @@ void in_core_execute(INCore *core)
             jump = a >= b;
             break;
         }
-        target = l->pc + l->imm;
         break;
     case OPCODE_OP_IMM_32:
     case OPCODE_OP_32:
@@ -161,20 +165,24 @@ void in_core_execute(INCore *core)
     }
     l->result = rv_word(l->result);
     l->mem_addr = rv_word(l->mem_addr);
-    target = rv_word(target);
-    if (jump)
+    if (op != OPCODE_BRANCH && op != OPCODE_JAL && op != OPCODE_JALR)
+        return;
+
+    uint64_t actual_pc = rv_control_next_pc(l, jump);
+    if (jump && (actual_pc & 3))
     {
-        if (target & 3)
-        {
-            l->exception = 1;
-            l->tval = target;
-        }
-        else
-        {
-            core->fetch_pc = target;
-            core->fetch_done = 0;
-            core->redirected = 1;
-            core->stats.flushes++;
-        }
+        l->exception = 1;
+        l->tval = actual_pc;
+        return;
+    }
+    l->branch_taken = jump;
+    int redirect = core->config.branch_prediction == BRANCH_PREDICT_NONE
+                       ? jump : actual_pc != l->predicted_pc;
+    if (redirect)
+    {
+        core->fetch_pc = actual_pc;
+        core->fetch_done = 0;
+        core->redirected = 1;
+        core->stats.flushes++;
     }
 }

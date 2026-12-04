@@ -13,7 +13,8 @@ import shutil
 import struct
 import subprocess
 import sys
-from trace_codec import read_frames
+
+from lib.rvt_reader import read_frames
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = re.compile(r'^core\s+(\d+):\s+([0-3])\s+(0x[0-9a-fA-F]+)\s+\((0x[0-9a-fA-F]+)\)(.*)$')
@@ -32,7 +33,6 @@ TRAP_CAUSES = {'trap_instruction_address_misaligned': 0, 'trap_instruction_acces
                'trap_user_ecall': 8, 'trap_supervisor_ecall': 9, 'trap_machine_ecall': 11,
                'trap_instruction_page_fault': 12, 'trap_load_page_fault': 13,
                'trap_store_page_fault': 15}
-SUITE = ('smoke', 'csr', 'atomic', 'traps', 'privilege', 'interrupt', 'sv39')
 # Spike 的五条复位 ROM 指令不属于客户程序；严格检查其 PC 序列后排除。
 RESET_PCS = [0x1000, 0x1004, 0x1008, 0x100c, 0x1010]
 
@@ -306,7 +306,7 @@ def run(argv, **kwargs):
     return proc
 
 
-def run_case(sim, spike, elf, out):
+def run_case(sim, spike, elf, out, dut_file):
     if not elf.is_file():
         raise ValueError(f'image missing: {elf}; run `make -C programs/testcode`')
     # 符号一次性取全：Spike 靠 tohost 握手退出，靠 test_done 定位截断点。
@@ -316,7 +316,8 @@ def run_case(sim, spike, elf, out):
         raise ValueError(f'{elf} lacks {", ".join(missing)}; run `make -C programs/testcode`')
     stop = symbols['test_done']
     out.mkdir(parents=True, exist_ok=True)
-    dut_file, raw = out / 'dut.rvt', out / 'spike-commit.log'
+    dut_file.parent.mkdir(parents=True, exist_ok=True)
+    raw = out / 'spike-commit.log'
     console = out / 'spike-console.log'
     for stale in (dut_file, raw, console):  # 残留产物会让失败的下一次运行被误读
         stale.unlink(missing_ok=True)
@@ -369,23 +370,27 @@ def run_case(sim, spike, elf, out):
     print(f'SPIKE DIFFTEST PASS: {elf.stem}: {len(dut)} architectural events matched')
     print('Compared PC, instruction, privilege, register/memory results and trap cause/tval; negative check PASS')
     print(f'Artifacts: {out}')
+    print(f'Trace: {dut_file}')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sim', type=Path, default=ROOT / 'build/sim',
-                        help='被测模拟器，默认 build/sim；需要 ENABLE_TRACE=ON')
+    parser.add_argument('--sim', type=Path, default=ROOT / 'build/simulator',
+                        help='被测模拟器，默认 build/simulator；需要 ENABLE_TRACE=ON')
     parser.add_argument('--spike', default=shutil.which('spike'),
                         help='Spike 路径，默认从 PATH 查找')
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--elf', type=Path, help='指定一个测试 ELF，默认匹配模拟器位宽的 diff_smoke.elf')
-    selection.add_argument('--suite', action='store_true', help='运行完整差分：RV32 六组，RV64 额外包含 Sv39')
-    parser.add_argument('--out', type=Path, default=ROOT / 'out/spike',
-                        help='产物根目录，默认 out/spike；按 rv32/rv64 和程序名分层')
+    selection.add_argument('--elf', type=Path, help='指定测试 ELF，默认使用与模拟器位宽匹配的 riscv_tests.elf')
+    selection.add_argument('--suite', action='store_true', help='运行完整差分测试 ELF（默认）')
+    parser.add_argument('--out', type=Path,
+                        help='全部产物的自定义根目录。默认日志在 out/spike，轨迹在 out/traces/spike')
     args = parser.parse_args()
     if not args.spike:
         parser.error('spike not found in PATH; see tools/README.md')
-    sim, spike, out = args.sim.resolve(), Path(args.spike).resolve(), args.out.resolve()
+    sim, spike = args.sim.resolve(), Path(args.spike).resolve()
+    custom_out = args.out.resolve() if args.out is not None else None
+    out = custom_out or ROOT / 'out/spike'
+    traces = custom_out or ROOT / 'out/traces/spike'
     for executable in (sim, spike):
         if not executable.is_file():
             parser.error(f'executable missing: {executable}; see tools/README.md')
@@ -395,13 +400,11 @@ def main():
         parser.error('expected a riscv-sim build with ENABLE_TRACE=ON')
     xlen = int(architecture[1])
     directory = ROOT / f'programs/testcode/prebuilt/rv{xlen}'
-    images = [directory / f'diff_{name}.elf' for name in SUITE
-              if name != 'sv39' or xlen == 64] if args.suite else [
-        args.elf.resolve() if args.elf else directory / 'diff_smoke.elf']
-    for elf in images:
-        run_case(sim, spike, elf, out / f'rv{xlen}' / elf.stem)
+    elf = args.elf.resolve() if args.elf else directory / 'riscv_tests.elf'
+    case = Path(f'rv{xlen}') / elf.stem
+    run_case(sim, spike, elf, out / case, traces / case / 'dut.rvt')
     if args.suite:
-        print(f'SPIKE SUITE PASS: RV{xlen}, {len(images)} programs')
+        print(f'SPIKE SUITE PASS: RV{xlen}')
 
 
 if __name__ == '__main__':

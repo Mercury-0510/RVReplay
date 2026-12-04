@@ -36,6 +36,7 @@ option(ENABLE_TRACE "Compile per-cycle trace support" ON)
 
 add_library(riscv_core STATIC
     src/riscvsim/core/core.c
+    src/riscvsim/core/branch_predictor.c
     src/riscvsim/core/fetch.c
     src/riscvsim/core/memory.c
     src/riscvsim/core/mmu.c
@@ -60,9 +61,9 @@ add_library(sim_machine STATIC src/riscvsim/system/machine.c)
 target_link_libraries(sim_machine PUBLIC riscv_core sim_memory)
 configure_sim_target(sim_machine)
 
-add_executable(sim src/riscvsim/main.c src/riscvsim/cli.c)
-target_link_libraries(sim PRIVATE sim_machine)
-configure_sim_target(sim)
+add_executable(simulator src/riscvsim/main.c src/riscvsim/cli.c)
+target_link_libraries(simulator PRIVATE sim_machine)
+configure_sim_target(simulator)
 
 option(BUILD_TESTING "Build tests and register them with CTest" OFF)
 include(CTest)
@@ -75,7 +76,8 @@ if(BUILD_TESTING)
         add_test(NAME ${test} COMMAND test_${test})
     endforeach()
     add_test(NAME tools COMMAND ${Python3_EXECUTABLE}
-                                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tools.py $<TARGET_FILE:sim> ${RISCV_XLEN})
+                                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tools.py
+                                $<TARGET_FILE:simulator> ${RISCV_XLEN})
     set_tests_properties(core devices system image mmu interrupts virtio tools PROPERTIES TIMEOUT 60)
 endif()
 

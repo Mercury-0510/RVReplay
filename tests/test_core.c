@@ -305,6 +305,113 @@ static void test_privileged_modes(void)
     demo_line("特权模式演示：6 组全部通过");
 }
 
+static void test_forwarding(void)
+{
+    const uint32_t program[] = {
+        imm(0x13, 1, 0, 0, 7),
+        imm(0x13, 1, 0, 1, 1),
+        imm(0x13, 3, 0, 1, 2), /* Read the newer of two writes to x1. */
+        imm(0x13, 4, 0, 1, 3), /* Read x1 from MEM. */
+        imm(0x13, 0, 0, 0, 99),
+        store(2, 4, 0, 4),
+        store(2, 3, 0, 0),
+        imm(0x03, 2, 2, 0, 0),
+        reg(0, 0), /* Read x2 from the preceding load. */
+        csr(CSR_F3_RW, 5, 3, CSR_MSCRATCH),
+        imm(0x13, 6, 0, 5, 1),
+    };
+    const size_t count = sizeof(program) / sizeof(program[0]);
+
+    setup(program, count);
+    csr_store(&cpu, CSR_MSCRATCH, 42);
+    run();
+
+    CHECK(!cpu.trapped && core.stats.retired == count);
+    CHECK(cpu.regs[0] == 0 && cpu.regs[1] == 8 && cpu.regs[2] == 10);
+    CHECK(cpu.regs[3] == 18 && cpu.regs[4] == 11);
+    CHECK(cpu.regs[5] == 42 && cpu.regs[6] == 43 && cpu.csr[CSR_MSCRATCH] == 18);
+    CHECK(ram[0] == 10 && ram[4] == 11);
+    CHECK(core.stats.stalls == 2 && cpu.clock == count + 6);
+    CHECK(core.stats.forwarded_operands >= 5);
+
+    const uint32_t fault[] = {
+        csr(CSR_F3_RW, 1, 2, CSR_CYCLE), /* Illegal write detected in WB. */
+        store(2, 1, 0, 0),
+        imm(0x13, 3, 0, 1, 1),
+    };
+    setup(fault, sizeof(fault) / sizeof(fault[0]));
+    cpu.regs[1] = 5;
+    run();
+    CHECK(cpu.trapped && cpu.trap_cause == 2 && cpu.trap_pc == BASE);
+    CHECK(core.stats.retired == 0 && ram[0] == 0 && cpu.regs[3] == 0);
+}
+
+static void test_branch_prediction(void)
+{
+    const struct
+    {
+        BranchPredictionMode mode;
+        uint64_t misses;
+    } strategies[] = {
+        {BRANCH_PREDICT_NONE, 27},
+        {BRANCH_PREDICT_STATIC, 13},
+        {BRANCH_PREDICT_ONE_BIT, 10},
+        {BRANCH_PREDICT_TWO_BIT, 9},
+    };
+    const uint32_t loop[] = {
+        imm(0x13, 5, 0, 5, 1),
+        imm(0x13, 1, 0, 1, 1),
+        branch(6, 8), /* x1 < x2: taken three times for each not-taken. */
+        imm(0x13, 1, 0, 0, 0),
+        branch_regs(1, 5, 6, -16), /* x5 != x6. */
+        imm(0x13, 7, 0, 0, 42),
+    };
+    const uint32_t taken[] = {
+        branch(0, 12),
+        store(2, 2, 0, 0),
+        0xffffffff,
+        imm(0x13, 7, 0, 0, 42),
+    };
+    const uint32_t not_taken[] = {
+        jal(5, 12),
+        store(2, 2, 0, 0),
+        0xffffffff,
+        branch(1, -8),
+        imm(0x13, 7, 0, 5, 0),
+    };
+    uint64_t previous_cycles = 0;
+
+    for (size_t i = 0; i < sizeof(strategies) / sizeof(strategies[0]); ++i)
+    {
+        setup(loop, sizeof(loop) / sizeof(loop[0]));
+        core.config.branch_prediction = strategies[i].mode;
+        cpu.regs[2] = 4;
+        cpu.regs[6] = 16;
+        run();
+        CHECK(!cpu.trapped && core.stats.retired == 69);
+        CHECK(cpu.regs[1] == 0 && cpu.regs[5] == 16 && cpu.regs[7] == 42);
+        CHECK(core.stats.conditional_branches == 32);
+        CHECK(core.stats.branch_mispredictions == strategies[i].misses);
+        if (i > 0)
+            CHECK(cpu.clock < previous_cycles);
+        previous_cycles = cpu.clock;
+
+        setup(taken, sizeof(taken) / sizeof(taken[0]));
+        core.config.branch_prediction = strategies[i].mode;
+        cpu.regs[1] = cpu.regs[2] = 19;
+        run();
+        CHECK(!cpu.trapped && core.stats.retired == 2 && cpu.regs[7] == 42 && ram[0] == 0);
+        CHECK(core.stats.conditional_branches == 1 && core.stats.branch_mispredictions == 1);
+
+        setup(not_taken, sizeof(not_taken) / sizeof(not_taken[0]));
+        core.config.branch_prediction = strategies[i].mode;
+        cpu.regs[1] = cpu.regs[2] = 19;
+        run();
+        CHECK(!cpu.trapped && core.stats.retired == 3 && cpu.regs[7] == BASE + 4 && ram[0] == 0);
+        CHECK(core.stats.conditional_branches == 1);
+        CHECK(core.stats.branch_mispredictions == (strategies[i].mode == BRANCH_PREDICT_STATIC));
+    }
+}
 
 #if RISCV_XLEN == 64
 static void test_alu(void)
@@ -377,8 +484,8 @@ static void test_m(void)
     CHECK(!cpu.trapped && core.stats.retired == 6);
     CHECK(cpu.regs[3] == 84 && cpu.regs[1] == 21 && ram[0] == 21);
     const unsigned execute_stalls = M_EX_MUL_CYCLES + M_EX_DIV_CYCLES - 2;
-    CHECK(core.stats.stalls == 8 && core.stats.execute_stalls == execute_stalls);
-    CHECK(cpu.clock == 18 + execute_stalls);
+    CHECK(core.stats.stalls == 0 && core.stats.execute_stalls == execute_stalls);
+    CHECK(cpu.clock == 10 + execute_stalls);
     for (unsigned f = 0; f < 8; ++f) {
         uint32_t z[] = {reg(f,1) & ~(31u << 7), imm(0x13,3,0,0,9)};
         setup(z,2); cpu.regs[1] = 0x80000000u; cpu.regs[2] = 0; run();
@@ -412,7 +519,7 @@ static void test_hazards(void)
                     store(2,1,0,0), imm(3,2,2,0,0), reg(0,0)};
     setup(p,5); run();
     CHECK(!cpu.trapped && cpu.regs[1]==8 && cpu.regs[2]==8 && cpu.regs[3]==16);
-    CHECK(core.stats.stalls == 6 && cpu.clock == 15 && core.stats.retired == 5);
+    CHECK(core.stats.stalls == 1 && cpu.clock == 10 && core.stats.retired == 5);
     uint32_t z[] = {imm(0x13,0,0,0,5), imm(0x13,1,0,0,3)};
     setup(z,2); run(); CHECK(cpu.regs[0]==0 && cpu.regs[1]==3 && core.stats.stalls==0);
     uint32_t independent[] = {imm(0x13,1,0,0,1),imm(0x13,2,0,0,2),imm(0x13,3,0,0,3)};
@@ -692,7 +799,7 @@ static void test_amo_pipeline(void)
     CHECK(cpu.regs[3] == 10 && cpu.regs[4] == 11 && cpu.regs[5] == 13);
     CHECK(word(16) == 13 && word(20) == 11);
 
-    CHECK(core.stats.stalls == 5 && core.stats.memory_stalls == 2 && cpu.clock == 17);
+    CHECK(core.stats.stalls == 1 && core.stats.memory_stalls == 2 && cpu.clock == 13);
 
     uint32_t q[] = {0x0020a023, amo(0, 3, 1, 2, 0), 0x0000a203,
                     amo(0, 5, 1, 2, 0), amo(1, 6, 1, 2, 0)};
@@ -736,8 +843,8 @@ static void test_lr_sc(void)
         atomic_setup(loop, 4);
         in_core_run(&core, 100);
         CHECK(!cpu.trapped && core.stats.retired == 4 && cpu.regs[4] == 0);
-        CHECK(word(16) == 11 && core.stats.stalls == 6 && core.stats.memory_stalls == 1);
-        CHECK(cpu.clock == 15 && !cpu.reservation_valid);
+        CHECK(word(16) == 11 && core.stats.stalls == 2 && core.stats.memory_stalls == 1);
+        CHECK(cpu.clock == 11 && !cpu.reservation_valid);
     }
 
     uint32_t twice[] = {amo(2, 0, 1, 0, 0), amo(3, 0, 1, 2, 0), amo(3, 3, 1, 2, 0)};
@@ -1146,6 +1253,7 @@ int main(void)
 {
     priv_demo = getenv("PRIV_DEMO") != NULL;
     test_integer(); test_atomic(); test_csrs(); test_traps();
+    test_forwarding(); test_branch_prediction();
     return 0;
 }
 
@@ -1194,6 +1302,7 @@ int main(void)
     csr_store(&cpu,CSR_MSCRATCH,UINT64_MAX);
     CHECK(csr_read(&cpu,CSR_MSCRATCH,&value)==0 && value==UINT32_MAX);
     test_privileged_modes();
+    test_forwarding(); test_branch_prediction();
     printf("RV32IMA: %u directed cases passed (incl. privileged modes)\n",cases);
     return 0;
 }

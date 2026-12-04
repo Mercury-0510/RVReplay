@@ -1,9 +1,8 @@
-/* RVT1 wire format: see docs/trace-format.md. */
+/* RVT2 encodes cycle records in columnar blocks inside a gzip stream. */
 #include "trace.h"
-#include "../core/core.h"
+#include "../core/core_internal.h"
 #include "../core/cpu_state.h"
 #include "../core/csr.h"
-#include "../core/opcodes.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +26,9 @@ enum
 {
     CSR_START = STAGES + 5 * ST_FIELDS,
     CSR_COUNT = 21,
-    FRAME_FIELDS = CSR_START + CSR_COUNT,
+    EX_PREDICTED_PC = CSR_START + CSR_COUNT,
+    EX_ACTUAL_PC,
+    FRAME_FIELDS,
     BLOCK_CYCLES = 4096
 };
 
@@ -49,7 +50,7 @@ static void write_bytes(TraceWriter *trace, const void *data, unsigned size)
         trace->failed = 1;
 }
 
-TraceWriter *trace_open(const char *path)
+TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction)
 {
     TraceWriter *trace = malloc(sizeof(*trace));
     if (!trace) return NULL;
@@ -65,7 +66,7 @@ TraceWriter *trace_open(const char *path)
     trace->failed = 0;
     trace->count = 0;
     (void)gzbuffer(trace->file, 65536);
-    static const uint8_t header[] = {'R', 'V', 'T', '1', RISCV_XLEN};
+    const uint8_t header[] = {'R', 'V', 'T', '2', RISCV_XLEN, (uint8_t)branch_prediction};
     write_bytes(trace, header, sizeof(header));
     return trace;
 }
@@ -208,6 +209,12 @@ static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt,
     }
 
     const unsigned op = l->insn & OPCODE_MASK;
+    if (op == OPCODE_BRANCH)
+    {
+        const bool missed = rv_control_next_pc(l, l->branch_taken) != l->predicted_pc;
+        out[EVENT] |= (1u << 18) | ((unsigned)missed << 19) | ((unsigned)l->branch_taken << 20) |
+                      ((unsigned)l->counter_before << 21) | ((unsigned)l->counter_after << 23);
+    }
     const unsigned atomic_op = l->insn >> 27;
     unsigned width = 0;
     if (op == OPCODE_STORE) width = 1u << ((l->insn >> 12) & 3);
@@ -219,6 +226,37 @@ static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt,
         const uint64_t value = op == OPCODE_AMO ? l->mem_value : l->rs2_value;
         out[STORE_VALUE] = width < 8 ? value & ((UINT64_C(1) << (width * 8)) - 1) : value;
     }
+}
+
+static bool has_control_transfer(const CPUStage *stage)
+{
+    if (!stage || !stage->has_data || stage->latch.exception)
+        return false;
+    const uint32_t insn = stage->latch.insn;
+    const unsigned funct3 = (insn >> 12) & 7;
+    switch (insn & OPCODE_MASK)
+    {
+    case OPCODE_BRANCH: return rv_valid_branch_funct3(funct3);
+    case OPCODE_JAL: return true;
+    case OPCODE_JALR: return funct3 == 0;
+    default: return false;
+    }
+}
+
+static void capture_prediction(uint64_t *out, const CPUStage *fetch, const CPUStage *execute)
+{
+    if (has_control_transfer(fetch))
+        out[FLAGS] |= (1u << 21) | ((unsigned)fetch->latch.prediction_counter << 17);
+    if (!has_control_transfer(execute))
+        return;
+
+    const InsnLatch *l = &execute->latch;
+    const uint64_t actual_pc = rv_control_next_pc(l, l->branch_taken);
+    const bool branch_missed = (l->insn & OPCODE_MASK) == OPCODE_BRANCH && actual_pc != l->predicted_pc;
+    out[FLAGS] |= (1u << 14) | ((unsigned)l->branch_taken << 15) | ((unsigned)branch_missed << 16) |
+                  ((unsigned)l->prediction_counter << 19);
+    out[EX_PREDICTED_PC] = l->predicted_pc;
+    out[EX_ACTUAL_PC] = actual_pc;
 }
 
 static void capture_control(uint64_t *out, const RISCVSIMCPUState *cpu)
@@ -243,7 +281,7 @@ static void capture_control(uint64_t *out, const RISCVSIMCPUState *cpu)
         csr[CSR_MCAUSE], csr[CSR_MTVAL], csr[CSR_MSCRATCH], csr[CSR_STVEC], csr[CSR_SEPC],
         csr[CSR_SCAUSE], csr[CSR_STVAL], csr[CSR_SSCRATCH], csr[CSR_MCOUNTEREN], csr[CSR_SCOUNTEREN]
     };
-    _Static_assert(sizeof(registers) / sizeof(*registers) == CSR_COUNT, "RVT1 CSR count");
+    _Static_assert(sizeof(registers) / sizeof(*registers) == CSR_COUNT, "RVT2 CSR count");
     for (unsigned index = 0; index < CSR_COUNT; ++index)
         out[CSR_START + index] = rv_word(registers[index]);
 }
@@ -273,7 +311,9 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
                  ((unsigned)!!core->irq_draining << 5) | (stall << 6) | (flush << 9) |
                  ((unsigned)core->simcpu->priv << 12);
     /* IF data is next_decode when the old ID latch has not been held. */
-    capture_stage(out + STAGES, hold_id ? NULL : &core->next_decode, ADVANCE, LATCH_ONLY);
+    const CPUStage *fetched = hold_id ? NULL : &core->next_decode;
+    capture_prediction(out, fetched, ex_advance ? &core->next_memory : NULL);
+    capture_stage(out + STAGES, fetched, ADVANCE, LATCH_ONLY);
     capture_stage(out + STAGES + ST_FIELDS, issue ? &core->next_execute : &core->decode,
                   issue ? ADVANCE : core->stalled ? WAITING : hold_id ? HELD : FLUSHED,
                   issue ? OPERANDS : LATCH_ONLY);

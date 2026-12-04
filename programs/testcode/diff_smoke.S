@@ -1,20 +1,22 @@
 /* RV32/RV64IMA。每条源寄存器都显式初始化，避免复位后的未知值混进差分比较。 */
+#include "diff_common.h"
 .section .text.init
-.globl _start, test_done
+.globl _start, test_smoke
 _start:
-    auipc x4, 0
+test_smoke:
+    lla x4, smoke_scratch
     addi x1, x0, -13
     addi x2, x0, 5
     add x3, x1, x2
-    sw x3, 0x400(x4)
-    lw x5, 0x400(x4)
+    sw x3, 0(x4)
+    lw x5, 0(x4)
     bne x3, x5, fail
-    sb x1, 0x404(x4)
-    lb x6, 0x404(x4)
-    lbu x7, 0x404(x4)
-    sh x1, 0x406(x4)
-    lh x8, 0x406(x4)
-    lhu x9, 0x406(x4)
+    sb x1, 4(x4)
+    lb x6, 4(x4)
+    lbu x7, 4(x4)
+    sh x1, 6(x4)
+    lh x8, 6(x4)
+    lhu x9, 6(x4)
     mul x10, x1, x2
     mulh x11, x1, x2
     mulhsu x12, x1, x2
@@ -28,37 +30,13 @@ loop:
     addi x18, x18, -1
     bne x18, x0, loop
     jal x19, target
-    sw x0, 0x400(x4) /* wrong path */
-fail:
-    addi x31, x0, -1
-    jal x0, fail
+    sw x0, 0(x4) /* wrong path */
 target:
-    auipc x20, 0
-    addi x20, x20, 12
+    lla x20, test_smoke_done
     jalr x21, x20, 0
-test_done:
-    addi x31, x0, 1
-    /* 用 HTIF 通知 Spike 退出（exitcode 0）：向 tohost 写 64 位值 1。
-     * 模拟器不实现 HTIF，它靠 --stop-pc test_done 在上一行停机，所以这几条
-     * 不会在被测侧执行——这段代码唯一的验证来源是 Spike 的进程退出码。 */
-    lla  x7, tohost
-    addi x8, x0, 1
-#if __riscv_xlen == 64
-    sd   x8, 0(x7)
-#else
-    sw   x8, 0(x7)
-    sw   x0, 4(x7)
-#endif
-halt:
-    jal x0, halt
+    finish_case test_smoke_done, test_csr
 
-/* HTIF 通信字。link.ld 把它固定在 0x80001000，与 .text 分开，因此不会
- * 撑大取指窗口，也不影响 test_done 之前任何一条指令的退休计数。 */
-.section .tohost,"aw",@progbits
-.align 3
-.globl tohost
-tohost:
-    .dword 0
-.globl fromhost
-fromhost:
-    .dword 0
+.section .bss
+.balign 8
+smoke_scratch:
+    .zero 8

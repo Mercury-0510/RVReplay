@@ -1,7 +1,7 @@
 #include "diff_common.h"
 .section .text.init
-.globl _start
-_start:
+.globl test_csr
+test_csr:
     li t0, 0x135
     csrw mscratch, t0
     csrr t1, mscratch
@@ -30,4 +30,4 @@ _start:
     csrw sscratch, t0
     csrr t1, sscratch
     bne t1, t0, fail
-    finish
+    finish_case test_csr_done, test_atomic

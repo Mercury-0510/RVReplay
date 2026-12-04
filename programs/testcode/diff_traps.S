@@ -1,7 +1,7 @@
 #include "diff_common.h"
 .section .text.init
-.globl _start
-_start:
+.globl test_traps
+test_traps:
     lla t0, handler
     csrw mtvec, t0
     li s0, 0
@@ -45,4 +45,4 @@ handler:
     csrw mepc, a1
     mret
 passed:
-    finish
+    finish_case test_traps_done, test_privilege

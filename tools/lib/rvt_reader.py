@@ -1,4 +1,4 @@
-"""Decode RVT1 simulator traces. The wire layout is in docs/trace-format.md."""
+"""Decode columnar RVT1 and RVT2 simulator traces from a gzip stream."""
 
 import gzip
 import struct
@@ -16,6 +16,15 @@ CSRS = (
 )
 CSR_START = STAGE_START + len(STAGES) * STAGE_FIELDS
 FIELDS = CSR_START + len(CSRS)
+PREDICTION_MODES = ('none', 'static', '1bit', '2bit')
+FLOW_KINDS = {0x63: 'branch', 0x6f: 'jal', 0x67: 'jalr'}
+EX_RESOLVED = 1 << 14
+EX_TAKEN = 1 << 15
+EX_MISS = 1 << 16
+IF_FLOW = 1 << 21
+WB_BRANCH = 1 << 18
+WB_MISS = 1 << 19
+WB_TAKEN = 1 << 20
 WORD_MASK = (1 << 64) - 1
 
 
@@ -38,13 +47,13 @@ def read_varint(read):
     raise ValueError('unterminated RVT integer')
 
 
-def read_block(read, count):
-    modes = read_exact(read, (FIELDS + 3) // 4)
-    if FIELDS % 4 and modes[-1] >> (2 * (FIELDS % 4)):
+def read_block(read, count, field_count=FIELDS):
+    modes = read_exact(read, (field_count + 3) // 4)
+    if field_count % 4 and modes[-1] >> (2 * (field_count % 4)):
         raise ValueError('reserved RVT column bits are set')
     zero = (0,) * count
     columns = []
-    for field in range(FIELDS):
+    for field in range(field_count):
         mode = (modes[field // 4] >> (2 * (field % 4))) & 3
         if mode == 0:
             columns.append(zero)
@@ -88,10 +97,43 @@ def decode_stage(fields, index, word_hex):
     return stage
 
 
-def decode_frame(row, xlen, cycle, retired):
+def flow_kind(stage):
+    kind = FLOW_KINDS.get(int(stage['insn'], 0) & 0x7f) if stage else None
+    if not kind:
+        raise ValueError('invalid RVT control-flow instruction')
+    return kind
+
+
+def decode_branch(row, word_hex, stages, flags, event, prediction):
+    dynamic = prediction in ('1bit', '2bit')
+    fetch = resolve = retire = None
+    if flags & IF_FLOW:
+        kind = flow_kind(stages['IF'])
+        fetch = dict(kind=kind, pc=stages['IF']['pc'], predicted=word_hex(row[1]),
+                     counter=(flags >> 17) & 3 if dynamic and kind == 'branch' else None)
+    if flags & EX_RESOLVED:
+        kind = flow_kind(stages['EX'])
+        predicted, actual = map(word_hex, row[FIELDS:FIELDS + 2])
+        resolve = dict(kind=kind, pc=stages['EX']['pc'], predicted=predicted, actual=actual,
+                       taken=bool(flags & EX_TAKEN), miss=predicted != actual,
+                       counter=(flags >> 19) & 3 if dynamic and kind == 'branch' else None)
+    if event & WB_BRANCH:
+        if flow_kind(stages['WB']) != 'branch' or stages['WB']['state'] != 'retired':
+            raise ValueError('invalid RVT retired branch')
+        retire = dict(pc=stages['WB']['pc'], miss=bool(event & WB_MISS), taken=bool(event & WB_TAKEN))
+        retire['from'] = (event >> 21) & 3 if dynamic else None
+        retire['to'] = (event >> 23) & 3 if dynamic else None
+    return dict(fetch=fetch, resolve=resolve, retire=retire)
+
+
+def decode_frame(row, xlen, cycle, retired, prediction=None):
     pc, next_pc, flags, time, irq_lines, tlb, reservation, width, event, wdata, store = row[:STAGE_START]
-    if flags >> 14 or event >> 18:
+    branch_trace = prediction is not None
+    if flags >> (22 if branch_trace else 14) or event >> (25 if branch_trace else 18):
         raise ValueError('reserved RVT frame bits are set')
+    if ((flags & EX_MISS and not flags & EX_RESOLVED) or
+            (event >> 18 and not event & WB_BRANCH)):
+        raise ValueError('invalid RVT branch event')
 
     mask = (1 << xlen) - 1
 
@@ -135,16 +177,21 @@ def decode_frame(row, xlen, cycle, retired):
         stall=(None, 'ID', 'EX', 'MEM', 'IRQ')[(flags >> 6) & 7],
         flush=(None, 'ID', 'EX', 'MEM', 'WB')[(flags >> 9) & 7],
         time=f'0x{time:016x}', irq_lines=word_hex(irq_lines),
-        csr={name: word_hex(value) for name, value in zip(CSRS, row[CSR_START:]) if value},
+        csr={name: word_hex(value) for name, value in zip(CSRS, row[CSR_START:FIELDS]) if value},
     )
     if xlen == 64:
         control['tlb_generation'] = f'0x{tlb:016x}'
     if width:
         control['reservation'] = dict(pa=word_hex(reservation), width=width)
-    return dict(cycle=cycle, xlen=xlen, pc=word_hex(pc), next_pc=word_hex(next_pc),
-                retired=retired, priv=(flags >> 12) & 3, redirect=(None, 'EX', 'control')[(flags >> 2) & 3],
-                halted=bool(flags & 16), irq_draining=bool(flags & 32),
-                stages=stages, events=events, control=control)
+    frame = dict(cycle=cycle, xlen=xlen, pc=word_hex(pc), next_pc=word_hex(next_pc),
+                 retired=retired, priv=(flags >> 12) & 3, redirect=(None, 'EX', 'control')[(flags >> 2) & 3],
+                 halted=bool(flags & 16), irq_draining=bool(flags & 32),
+                 stages=stages, events=events, control=control)
+    if branch_trace:
+        frame['branch_prediction'] = prediction
+        if flags & (IF_FLOW | EX_RESOLVED) or event & WB_BRANCH:
+            frame['branch'] = decode_branch(row, word_hex, stages, flags, event, prediction)
+    return frame
 
 
 def read_frames(path):
@@ -155,8 +202,17 @@ def read_frames(path):
             read = input_file.read
             header = read_exact(read, 5)
             xlen = header[4]
-            if header[:4] != b'RVT1' or xlen not in (32, 64):
-                raise ValueError('invalid RVT1 header')
+            version = header[:4]
+            if version not in (b'RVT1', b'RVT2') or xlen not in (32, 64):
+                raise ValueError('invalid RVT header')
+            prediction = None
+            field_count = FIELDS
+            if version == b'RVT2':
+                mode = read_exact(read, 1)[0]
+                if mode >= len(PREDICTION_MODES):
+                    raise ValueError('invalid RVT branch prediction mode')
+                prediction = PREDICTION_MODES[mode]
+                field_count += 2
             while True:
                 count, = struct.unpack('<H', read_exact(read, 2))
                 if count == 0:
@@ -165,9 +221,9 @@ def read_frames(path):
                     break
                 if count > BLOCK_CYCLES:
                     raise ValueError('invalid RVT block length')
-                for row in read_block(read, count):
+                for row in read_block(read, count, field_count):
                     cycle += 1
-                    frame = decode_frame(row, xlen, cycle, retired)
+                    frame = decode_frame(row, xlen, cycle, retired, prediction)
                     retired = frame['retired']
                     yield frame
     except (ValueError, IndexError, EOFError, OSError, zlib.error) as error:

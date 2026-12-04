@@ -41,11 +41,16 @@ static inline uint32_t store(unsigned f, unsigned rs, unsigned base, int offset)
 }
 
 
-static inline uint32_t branch(unsigned f, int offset)
+static inline uint32_t branch_regs(unsigned f, unsigned rs1, unsigned rs2, int offset)
 {
     uint32_t v = (uint32_t)offset & 8191;
-    return (v >> 12) << 31 | ((v >> 5) & 63) << 25 | 2u << 20 | 1u << 15 | f << 12 |
+    return (v >> 12) << 31 | ((v >> 5) & 63) << 25 | rs2 << 20 | rs1 << 15 | f << 12 |
            ((v >> 1) & 15) << 8 | ((v >> 11) & 1) << 7 | 0x63;
+}
+
+static inline uint32_t branch(unsigned f, int offset)
+{
+    return branch_regs(f, 1, 2, offset);
 }
 
 

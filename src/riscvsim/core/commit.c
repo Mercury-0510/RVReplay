@@ -2,6 +2,7 @@
 #include "csr.h"
 #include "cpu_state.h"
 #include "mmu.h"
+#include "../utils/trace.h"
 
 /* 判断异常/中断是否委托给 S 模式：M 模式自己处理，其余按 medeleg/mideleg 位判断。 */
 static int trap_delegated(const RISCVSIMCPUState *cpu, uint64_t cause)
@@ -212,6 +213,23 @@ int in_core_commit(INCore *core)
     core->simcpu->regs[0] = 0;
     core->stats.retired++;
     core->simcpu->instret++;
+    if (op == OPCODE_BRANCH)
+    {
+        uint64_t actual_pc = rv_control_next_pc(l, l->branch_taken);
+        core->stats.conditional_branches++;
+        core->stats.branch_mispredictions += actual_pc != l->predicted_pc;
+        BranchPredictionMode mode = core->config.branch_prediction;
+#if ENABLE_TRACE
+        const bool capture = core->trace && branch_predict_uses_history(mode);
+        if (capture)
+            l->counter_before = branch_predict_counter(&core->predictor, l->pc);
+#endif
+        branch_predict_update(&core->predictor, mode, l->pc, l->branch_taken);
+#if ENABLE_TRACE
+        if (capture)
+            l->counter_after = branch_predict_counter(&core->predictor, l->pc);
+#endif
+    }
     if (core->config.stop_pc_valid && l->pc == core->config.stop_pc) {
         core->halted = 1;
         return 1;

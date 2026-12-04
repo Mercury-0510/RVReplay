@@ -2,475 +2,86 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>CPU 回放 · riscv-sim</title>
-<style>
-    :root {
-        color-scheme: light;
-        --background: #fff;
-        --panel: #f7f8fa;
-        --border: #d9dde3;
-        --text: #22272e;
-        --muted: #59636f;
-        --line: #9da8b3;
-        --accent: #125abb;
-        --highlight: #e9f2ff;
-        --selection: #d6e8ff;
-        --advance: #087347;
-        --advance-bg: #dbf5e7;
-        --idle: #aa3c3a;
-        --idle-bg: #ffede8;
-        --waiting: #8d5000;
-        --waiting-bg: #ffedbf;
-        --held: #285e9b;
-        --held-bg: #deecff;
-        --flushed: #6e36ae;
-        --flushed-bg: #efdefd;
-        --trap: #99172f;
-        --trap-bg: #ffd9e1;
-        --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
-        color: var(--text);
-        font: 14px/1.5 system-ui, sans-serif;
-        scrollbar-gutter: stable;
-    }
-    *, *::before, *::after { box-sizing: border-box; }
-    body { margin: 0; background: var(--background); }
-    [hidden] { display: none !important; }
-    main { max-width: 1500px; margin: auto; padding: 20px clamp(12px, 3vw, 36px); }
-    h1, h2, h3, p { margin: 0; }
-    h1 { font-size: 20px; font-weight: 600; }
-    h2 { font-size: 14px; font-weight: 600; }
-    code, output, .mono { font-family: var(--mono); }
-    button, select, input[type="number"] {
-        font: inherit;
-        color: inherit;
-        background: var(--background);
-        border: 1px solid var(--border);
-        border-radius: 3px;
-        padding: 4px 8px;
-    }
-    button:not(:disabled), select, input[type="checkbox"] { cursor: pointer; }
-    button:not(:disabled):hover { background: var(--panel); }
-    button:disabled { color: var(--muted); opacity: .65; }
-    input { accent-color: var(--accent); }
-    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .top, .imports, .toolbar, .group, .section-head, .module {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 8px;
-    }
-    .top, .section-head, .module { justify-content: space-between; }
-    .architecture, .readout, .stage-pc, .register-name, dt, .muted { color: var(--muted); }
-    .imports { margin-top: 12px; gap: 8px 14px; }
-    .imports input { max-width: 100%; }
-    #import-status { margin-top: 6px; overflow-wrap: anywhere; }
-    #import-status[data-error="true"] { color: #a12622; }
-    .toolbar {
-        margin: 12px 0 16px;
-        padding: 9px 0;
-        border-block: 1px solid var(--border);
-        gap: 6px 14px;
-    }
-    .scrubber { flex: 1 1 220px; min-width: 0; flex-wrap: nowrap; }
-    .scrubber input { flex: 1; min-width: 0; margin: 0; }
-    .scrubber output { min-width: 8ch; text-align: right; white-space: nowrap; }
-    #play {
-        min-width: 54px;
-        color: #fff;
-        background: var(--accent);
-        border-color: var(--accent);
-    }
-    #play:not(:disabled):hover { background: #104d9e; }
-    .cpi-panel { margin-bottom: 16px; }
-    .cpi-panel .section-head { flex-wrap: nowrap; }
-    .cpi-summary { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-    .cpi-value { color: var(--accent); font-size: 16px; font-weight: 600; }
-    .cpi-sample { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .cpi-window-controls { display: flex; gap: 6px; align-items: center; flex: none; }
-    .cpi-window { flex: none; font-size: 12px; white-space: nowrap; }
-    .cpi-window input { inline-size: 8ch; margin-inline: 4px; }
-    #cpi-auto { padding: 3px 6px; font-size: 12px; white-space: nowrap; }
-    .cpi-plot {
-        position: relative;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-    }
-    #cpi-plot {
-        display: block;
-        width: 100%;
-        height: clamp(144px, 22vh, 196px);
-        cursor: crosshair;
-        touch-action: pan-y;
-    }
-    #cpi-plot[data-zoomed] { cursor: grab; }
-    #cpi-plot[data-dragging] { cursor: grabbing; }
-    .cpi-cursor, .cpi-point { position: absolute; pointer-events: none; }
-    .cpi-cursor { width: 1px; background: var(--line); }
-    .cpi-point {
-        width: 8px;
-        height: 8px;
-        border: 1px solid var(--background);
-        border-radius: 50%;
-        background: var(--accent);
-        transform: translate(-50%, -50%);
-    }
-    #cpi-resize {
-        display: block;
-        width: 100%;
-        height: 12px;
-        padding: 0;
-        border: 0;
-        border-radius: 0 0 8px 8px;
-        cursor: ns-resize;
-        touch-action: none;
-    }
-    #cpi-resize::after {
-        content: "";
-        display: block;
-        width: 30px;
-        height: 3px;
-        margin-inline: auto;
-        border-radius: 2px;
-        background: var(--line);
-    }
-    .cpi-navigation { display: flex; gap: 10px; align-items: center; margin-top: 6px; }
-    #cpi-pan {
-        flex: 1;
-        min-width: 0;
-        height: 12px;
-        margin: 0;
-        appearance: none;
-        border-radius: 4px;
-        background: var(--panel);
-        cursor: ew-resize;
-    }
-    #cpi-pan:disabled { cursor: default; opacity: .55; }
-    #cpi-pan::-webkit-slider-thumb {
-        appearance: none;
-        width: var(--cpi-visible, 100%);
-        min-width: 16px;
-        height: 10px;
-        border-radius: 4px;
-        background: var(--line);
-    }
-    #cpi-pan::-moz-range-thumb {
-        width: var(--cpi-visible, 100%);
-        min-width: 16px;
-        height: 10px;
-        border: 0;
-        border-radius: 4px;
-        background: var(--line);
-    }
-    .cpi-zoom { display: flex; gap: 4px; }
-    .cpi-zoom button { min-width: 28px; padding: 2px 6px; font-size: 12px; }
-    .workspace {
-        display: grid;
-        grid-template-columns: minmax(0, 4fr) minmax(0, 5fr);
-        gap: 18px;
-        align-items: start;
-    }
-    .program-column, .listing, .inspector, .inspector section { min-width: 0; }
-    .program-column { display: grid; gap: 12px; }
-    .section-head { min-height: 32px; margin-bottom: 5px; }
-    .section-head .muted { font-size: 12px; overflow-wrap: anywhere; }
-    .follow { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
-    .follow input { margin: 0; }
-    .program-scroll {
-        --row-height: 26px;
-        height: clamp(250px, 50vh, 560px);
-        overflow: auto;
-        border: 1px solid var(--border);
-        scrollbar-gutter: stable;
-    }
-    .program-scroll:focus-visible, .detail-scroll:focus-visible { outline-offset: -2px; }
-    .program-head, .program-row {
-        display: grid;
-        grid-template-columns: 17ch 19ch minmax(17ch, 1fr);
-        align-items: center;
-        height: var(--row-height);
-        min-width: 430px;
-        padding-inline: 8px;
-        font: 12px/1.4 var(--mono);
-        white-space: nowrap;
-    }
-    .program-head {
-        z-index: 1;
-        position: sticky;
-        top: 0;
-        color: var(--muted);
-        background: var(--panel);
-        border-bottom: 1px solid var(--border);
-    }
-    .program-space { position: relative; min-width: 430px; }
-    .program-rows { position: absolute; inset-inline: 0; top: 0; }
-    .program-row.active { background: var(--highlight); }
-    .program-row.selected { background: var(--selection); box-shadow: inset 3px 0 var(--accent); }
-    .program-marks { display: flex; gap: 3px; }
-    .stage-mark, .state { font-size: 11px; font-weight: 600; line-height: 16px; }
-    .stage-mark {
-        padding: 1px 4px;
-        border-radius: 3px;
-        background: var(--state-color);
-        color: #fff;
-    }
-    .state { color: var(--state-color); }
-    .program-empty { padding: 8px; color: var(--muted); }
-    .pipeline-head { flex-wrap: nowrap; }
-    .pipeline-head h2 { white-space: nowrap; }
-    .readout { min-width: 0; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .cpu { overflow-x: auto; }
-    .diagram { min-width: 545px; padding: 1px 2px 8px; }
-    .feedback {
-        position: relative;
-        --wire: var(--line);
-        height: 17px;
-        text-align: center;
-        color: var(--muted);
-        font-size: 11px;
-    }
-    .feedback[data-active="true"] { color: var(--wire); font-weight: 600; }
-    .feedback span { position: relative; top: -9px; padding: 0 5px; background: var(--background); white-space: nowrap; }
-    .feedback::after {
-        content: "";
-        position: absolute;
-        left: -4px;
-        bottom: 0;
-        width: 7px;
-        height: 7px;
-        border: solid var(--wire);
-        border-width: 0 1px 1px 0;
-        transform: rotate(45deg);
-    }
-    .pc-feedback { margin: 13px 10% 0; border: 1px solid var(--wire); border-bottom: 0; }
-    .pc-feedback[data-source="EX"] { margin-right: 50%; }
-    .pc-feedback[data-active="true"] { --wire: var(--flushed); }
-    .writeback-feedback { margin: 0 10% 6px 30%; border: 1px solid var(--wire); border-top: 0; }
-    .writeback-feedback[data-active="true"] { --wire: var(--advance); }
-    .writeback-feedback span { top: 8px; }
-    .writeback-feedback::after { top: 0; transform: rotate(225deg); }
-    .pipeline {
-        --gap: 14px;
-        display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
-        gap: var(--gap);
-    }
-    .stage {
-        position: relative;
-        display: grid;
-        grid-template-rows: 18px 34px 16px;
-        align-items: start;
-        min-width: 0;
-        gap: 3px;
-        padding: 5px 6px;
-        border-color: transparent;
-        border-radius: 8px;
-        text-align: left;
-        --wire: var(--line);
-    }
-    [data-state="advance"], [data-state="retired"] { --state-color: var(--advance); --state-bg: var(--advance-bg); }
-    [data-state="idle"] { --state-color: var(--idle); --state-bg: var(--idle-bg); }
-    [data-state="waiting"] { --state-color: var(--waiting); --state-bg: var(--waiting-bg); }
-    [data-state="held"] { --state-color: var(--held); --state-bg: var(--held-bg); }
-    [data-state="flushed"] { --state-color: var(--flushed); --state-bg: var(--flushed-bg); }
-    [data-state="trap"] { --state-color: var(--trap); --state-bg: var(--trap-bg); }
-    .stage[data-state] { background: var(--state-bg); }
-    .stage[data-state]:hover {
-        background: var(--state-bg);
-        box-shadow: inset 0 0 0 1px var(--state-color);
-    }
-    .stage[data-state="advance"] { --wire: var(--advance); }
-    .stage[data-state="flushed"] .assembly { text-decoration: line-through; }
-    .stage[aria-pressed="true"],
-    .stage[aria-pressed="true"]:hover { box-shadow: inset 0 0 0 2px var(--accent); }
-    .stage:not(:last-child)::before, .stage:not(:last-child)::after {
-        content: "";
-        position: absolute;
-        top: 50%;
-        pointer-events: none;
-    }
-    .stage:not(:last-child)::before {
-        left: calc(100% + 1px);
-        width: calc(var(--gap) - 2px);
-        border-top: 1px solid var(--wire);
-    }
-    .stage:not(:last-child)::after {
-        left: calc(100% + var(--gap) - 6px);
-        width: 5px;
-        height: 5px;
-        border: solid var(--wire);
-        border-width: 1px 1px 0 0;
-        transform: translateY(-2px) rotate(45deg);
-    }
-    .module { gap: 2px; flex-wrap: nowrap; white-space: nowrap; }
-    .stage-pc { font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .stage .assembly {
-        display: -webkit-box;
-        -webkit-box-orient: vertical;
-        -webkit-line-clamp: 2;
-        overflow: hidden;
-        font-size: 12px;
-        line-height: 1.4;
-        overflow-wrap: anywhere;
-    }
-    .inspector section + section { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 9px; }
-    .pipeline-message { block-size: 42px; }
-    .pipeline-notice {
-        padding: 3px 8px;
-        border-left: 3px solid var(--state-color);
-        color: var(--state-color);
-        background: var(--state-bg);
-        font-size: 12px;
-        overflow-wrap: anywhere;
-        max-block-size: 100%;
-        overflow: auto;
-    }
-    .stage-details {
-        display: grid;
-        grid-template-rows: auto minmax(0, 1fr);
-        gap: 5px;
-        block-size: clamp(174px, 23vh, 224px);
-        visibility: hidden;
-    }
-    .stage-details[data-open] { visibility: visible; }
-    .detail-scroll {
-        min-width: 0;
-        padding: 6px 8px;
-        border: 1px solid var(--border);
-        overflow: auto;
-        scrollbar-gutter: stable;
-    }
-    .detail-scroll h3 { font-size: 13px; overflow-wrap: anywhere; }
-    .facts { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 4px 0 0; }
-    dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-    .csr-info { margin-left: 8px; color: var(--muted); font-size: 12px; }
-    .csr-details { margin-top: 8px; }
-    .csr-details summary { cursor: pointer; color: var(--accent); }
-    .csr-scroll { max-height: 320px; overflow: auto; margin-top: 4px; }
-    .csr-table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 12px; }
-    .csr-table th, .csr-table td { padding: 3px 6px; border-bottom: 1px solid var(--border); text-align: left; }
-    .csr-table td { overflow-wrap: anywhere; }
-    .csr-table thead { position: sticky; top: 0; background: var(--background); }
-    .csr-table td:nth-child(2) { width: 1%; white-space: nowrap; }
-    .csr-table tbody th { font-weight: 500; }
-    .csr-table [data-changed="true"] { background: var(--highlight); }
-    .csr-table [data-changed="true"] th::before { content: "• "; color: var(--accent); }
-    .registers {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
-        gap: 1px 8px;
-        margin-top: 4px;
-    }
-    .register { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; padding: 2px 5px; }
-    .register code { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .register[data-written="true"] {
-        color: var(--advance);
-        background: var(--advance-bg);
-        box-shadow: inset 2px 0 var(--advance);
-        font-weight: 600;
-    }
-    @media (max-width: 1040px) {
-        .workspace { grid-template-columns: minmax(0, 1fr); }
-        .program-scroll { height: clamp(234px, 36vh, 388px); }
-    }
-</style>
+<link rel="stylesheet" href="viewer/replay.css">
 </head>
 <body>
 <main>
     <header class="top">
-        <h1>CPU 回放</h1>
-        <span class="architecture mono" id="arch"></span>
+        <div class="group">
+            <h1>CPU 回放</h1>
+            <span class="architecture mono" id="arch"></span>
+            <p id="import-status" class="muted" role="status">选择模拟器生成的轨迹开始回放。</p>
+        </div>
+        <div class="imports" role="group" aria-label="本地文件">
+            <button id="open-trace" class="import-action" type="button">导入轨迹</button>
+            <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
+            <input id="trace-file" type="file" accept=".rvt" hidden>
+            <input id="image-file" type="file" hidden>
+        </div>
     </header>
-    <section class="imports" aria-label="本地文件">
-        <label class="group">轨迹 RVT <input id="trace-file" type="file" accept=".rvt"></label>
-        <label class="group">镜像（可选） <input id="image-file" type="file" disabled></label>
-    </section>
-    <p id="import-status" class="muted" role="status">选择模拟器生成的轨迹开始回放。</p>
     <div id="replay" hidden>
-        <section class="toolbar" aria-label="周期播放与数值设置">
-            <div class="group">
-                <button type="button" id="previous" aria-keyshortcuts="ArrowLeft">上一拍</button>
-                <button type="button" id="play">播放</button>
-                <button type="button" id="next" aria-keyshortcuts="ArrowRight">下一拍</button>
+        <div id="workspace" class="workspace" data-view="inspector">
+            <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="回放面板">
+                <button type="button" role="tab" data-view="inspector" aria-controls="inspector-panel" aria-selected="true">流水线</button>
+                <button type="button" role="tab" data-view="listing" aria-controls="listing-panel" aria-selected="false" tabindex="-1">汇编</button>
+                <button type="button" role="tab" data-view="predictor" aria-controls="branch-prediction" aria-selected="false" tabindex="-1" hidden>分支预测</button>
+                <button type="button" role="tab" data-view="control" aria-controls="control-panel" aria-selected="false" tabindex="-1">控制状态</button>
+                <button type="button" role="tab" data-view="cpi" aria-controls="cpi-chart" aria-selected="false" tabindex="-1">CPI</button>
             </div>
-            <div class="group scrubber">
-                <label for="cycle">周期</label>
-                <input id="cycle" type="range" min="1" value="1">
-                <output id="position" for="cycle"></output>
-            </div>
-            <label>速度
-                <select id="speed">
-                    <option value="1">1 拍/秒</option>
-                    <option value="3" selected>3 拍/秒</option>
-                    <option value="10">10 拍/秒</option>
-                    <option value="30">30 拍/秒</option>
-                </select>
-            </label>
-            <label>数值
-                <select id="number-format">
-                    <option value="hex">十六进制</option>
-                    <option value="signed">有符号十进制</option>
-                    <option value="unsigned">无符号十进制</option>
-                </select>
-            </label>
-        </section>
-
-        <section id="cpi-chart" class="cpi-panel" aria-labelledby="cpi-title">
-            <div class="section-head">
-                <div class="cpi-summary">
-                    <h2 id="cpi-title">CPI</h2>
-                    <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
-                    <span id="cpi-sample" class="cpi-sample muted mono"></span>
+            <section id="cpi-chart" class="cpi-panel" data-panel="cpi" role="tabpanel" aria-labelledby="cpi-title">
+                <div class="section-head">
+                    <div class="cpi-summary">
+                        <h2 id="cpi-title" title="Cycles Per Instruction · 每条指令的平均周期数">CPI</h2>
+                        <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
+                        <span id="cpi-sample" class="cpi-sample muted mono"></span>
+                    </div>
+                    <div class="cpi-window-controls">
+                        <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
+                        <button id="cpi-auto" type="button" aria-label="自动选择 CPI 窗口" title="按轨迹长度选择窗口" disabled>自动</button>
+                        <label class="follow"><input id="cpi-follow" type="checkbox">跟随当前拍</label>
+                    </div>
                 </div>
-                <div class="cpi-window-controls">
-                    <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
-                    <button id="cpi-auto" type="button" aria-label="自动选择 CPI 窗口" title="按轨迹长度选择窗口" disabled>自动</button>
+                <div class="cpi-plot">
+                    <canvas id="cpi-plot" role="img" aria-label="按周期显示窗口 CPI 的折线图" title="点击跳转，拖动平移"></canvas>
+                    <span id="cpi-pending" class="cpi-pending muted"></span>
+                    <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
+                    <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
+                    <span id="cpi-hover" class="cpi-hover" aria-hidden="true" hidden></span>
                 </div>
-            </div>
-            <div class="cpi-plot">
-                <canvas id="cpi-plot" role="img" aria-label="按周期显示窗口 CPI 的折线图" title="滚轮缩放，拖动平移，点击跳转"></canvas>
-                <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
-                <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
-                <button id="cpi-resize" type="button" aria-label="调整图表高度" title="上下拖动调整高度"></button>
-            </div>
-            <div class="cpi-navigation">
-                <input id="cpi-pan" type="range" aria-label="平移 CPI 时间轴" disabled>
-                <label class="follow"><input id="cpi-follow" type="checkbox">跟随当前拍</label>
-                <div class="cpi-zoom" role="group" aria-label="缩放 CPI 时间轴">
-                    <button id="cpi-zoom-out" type="button" aria-label="缩小 CPI 时间轴" disabled>−</button>
-                    <button id="cpi-zoom-in" type="button" aria-label="放大 CPI 时间轴" disabled>+</button>
-                    <button id="cpi-reset" type="button" aria-label="显示完整 CPI 曲线" disabled>全览</button>
-                </div>
-            </div>
-        </section>
-
-        <div class="workspace">
-            <div class="program-column">
-                <section class="listing" aria-labelledby="program-title">
-                    <div class="section-head">
-                        <div class="group">
-                            <h2 id="program-title">汇编</h2>
-                            <span id="program-source" class="muted"></span>
+                <div class="cpi-navigation">
+                    <div id="cpi-navigator" role="group" aria-label="CPI 时间轴"
+                        title="拖动两端缩放，拖动中间平移，双击返回全览">
+                        <div id="cpi-viewport">
+                            <button id="cpi-range-start" class="cpi-range-edge" role="slider" type="button"
+                                aria-label="可见范围起点" disabled></button>
+                            <button id="cpi-range-pan" role="slider" type="button" aria-label="平移可见范围" disabled></button>
+                            <button id="cpi-range-end" class="cpi-range-edge" role="slider" type="button"
+                                aria-label="可见范围终点" disabled></button>
                         </div>
-                        <label class="follow"><input type="checkbox" id="follow" checked>自动跟随</label>
+                        <span id="cpi-overview-cursor" aria-hidden="true" hidden></span>
                     </div>
-                    <div id="program-scroll" class="program-scroll" role="region" aria-labelledby="program-title" tabindex="0">
-                        <div class="program-head" aria-hidden="true"><span>阶段</span><span>地址</span><span>指令</span></div>
-                        <div id="program-space" class="program-space">
-                            <div id="program-rows" class="program-rows" role="list" aria-label="反汇编指令"></div>
-                        </div>
-                    </div>
-                </section>
-                <section id="stage-details" class="stage-details" aria-labelledby="stage-details-title">
-                    <h2 id="stage-details-title">流水段详情</h2>
-                    <div id="detail-scroll" class="detail-scroll" role="region" aria-labelledby="stage-details-title" tabindex="0">
-                        <h3 id="detail-title"></h3>
-                        <dl class="facts" id="facts"></dl>
-                    </div>
-                </section>
-            </div>
+                </div>
+            </section>
 
-            <div class="inspector">
+            <section id="listing-panel" class="listing" data-panel="listing" role="tabpanel" aria-labelledby="program-title">
+                <div class="section-head">
+                    <div class="group">
+                        <h2 id="program-title">汇编</h2>
+                        <span id="program-source" class="muted"></span>
+                    </div>
+                    <label class="follow"><input type="checkbox" id="follow" checked>自动跟随</label>
+                </div>
+                <div id="program-scroll" class="program-scroll" role="region" aria-labelledby="program-title" tabindex="0">
+                    <div class="program-head" aria-hidden="true"><span>阶段</span><span>地址</span><span>指令</span></div>
+                    <div id="program-space" class="program-space">
+                        <div id="program-rows" class="program-rows" role="list" aria-label="反汇编指令"></div>
+                    </div>
+                </div>
+            </section>
+
+            <div id="inspector-panel" class="inspector" data-panel="inspector" role="tabpanel" aria-labelledby="pipeline-title">
                 <section aria-labelledby="pipeline-title">
                     <div class="section-head pipeline-head">
                         <h2 id="pipeline-title">流水线</h2>
@@ -487,31 +98,100 @@
                         <p id="pipeline-notice" class="pipeline-notice" hidden></p>
                     </div>
                 </section>
-                <section aria-labelledby="register-title">
-                    <h2 id="register-title">整数寄存器 · 本拍结束</h2>
-                    <div class="registers" id="registers"></div>
-                </section>
-                <section aria-labelledby="control-title">
-                    <h2 id="control-title">控制状态 · 本拍结束</h2>
-                    <dl class="facts" id="control-facts"></dl>
-                    <details id="csr-details" class="csr-details">
-                        <summary>CSR 明细</summary>
-                        <div class="csr-scroll" role="region" aria-label="CSR 明细" tabindex="0">
-                            <table class="csr-table" aria-label="控制与状态寄存器">
-                                <thead><tr><th scope="col">寄存器</th><th scope="col">值</th><th scope="col">位域与含义</th></tr></thead>
-                                <tbody id="csr-rows"></tbody>
-                            </table>
-                        </div>
-                    </details>
+                <section class="register-panel" aria-labelledby="register-title">
+                    <div class="section-head">
+                        <h2 id="register-title">整数寄存器</h2>
+                        <label class="group number-format">数值
+                            <select id="number-format">
+                                <option value="hex">十六进制</option>
+                                <option value="signed">有符号十进制</option>
+                                <option value="unsigned">无符号十进制</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="registers" id="registers" role="region" aria-labelledby="register-title" tabindex="0"></div>
                 </section>
             </div>
+            <section id="branch-prediction" class="branch-panel" data-panel="predictor" role="tabpanel" aria-label="分支预测" hidden></section>
+            <section id="control-panel" class="control-panel" data-panel="control" role="tabpanel" aria-labelledby="control-title">
+                <div class="control-layout">
+                    <div class="control-overview">
+                        <h2 id="control-title">控制状态</h2>
+                        <div id="control-facts" class="control-state"></div>
+                    </div>
+                    <section id="csr-panel" class="csr-panel" aria-label="控制与状态寄存器">
+                        <div class="csr-change-bar">
+                            <span class="csr-change-label">本拍变化</span>
+                            <div id="csr-changes" role="group" aria-label="变化的寄存器"></div>
+                        </div>
+                        <details id="csr-details" class="csr-details" open>
+                            <summary title="Control and Status Registers · 控制与状态寄存器">全部 CSR</summary>
+                            <div class="csr-scroll" role="region" aria-label="CSR 明细" tabindex="0">
+                                <table class="csr-table" aria-label="控制与状态寄存器">
+                                    <thead><tr><th scope="col">寄存器</th><th scope="col">值</th><th scope="col">位域与含义</th></tr></thead>
+                                    <tbody id="csr-rows"></tbody>
+                                </table>
+                            </div>
+                        </details>
+                    </section>
+                </div>
+            </section>
         </div>
+        <dialog id="stage-details" class="replay-dialog stage-details" aria-labelledby="stage-details-title">
+            <header class="dialog-head">
+                <h2 id="stage-details-title" tabindex="-1" autofocus>流水段详情</h2>
+                <code id="detail-title" class="detail-instruction"></code>
+                <form method="dialog"><button id="close-stage-details" aria-label="关闭流水段详情">关闭</button></form>
+            </header>
+            <div id="detail-scroll" class="detail-scroll" role="region" aria-labelledby="detail-title" tabindex="0">
+                <dl class="facts" id="facts"></dl>
+            </div>
+        </dialog>
+        <dialog id="branch-table-dialog" class="replay-dialog branch-table-dialog" aria-labelledby="branch-table-title">
+            <header class="dialog-head">
+                <h2 id="branch-table-title" tabindex="-1" autofocus>分支预测表</h2>
+                <code id="branch-table-current" class="detail-instruction"></code>
+                <form method="dialog"><button id="close-branch-table" aria-label="关闭分支预测表">关闭</button></form>
+            </header>
+            <div id="branch-table" class="branch-table-body" role="region" aria-label="256 个预测表项" tabindex="0"></div>
+        </dialog>
+        <footer id="playback-dock" class="playback-dock">
+            <div class="playback-controls" role="group" aria-label="周期播放">
+                <div class="group transport">
+                    <button type="button" id="previous" aria-keyshortcuts="ArrowLeft">上一拍</button>
+                    <button type="button" id="play" aria-keyshortcuts="Space" title="播放 / 暂停（空格）">播放</button>
+                    <button type="button" id="next" aria-keyshortcuts="ArrowRight">下一拍</button>
+                </div>
+                <div class="group scrubber">
+                    <label for="cycle">周期</label>
+                    <input id="cycle" type="range" min="1" value="1">
+                    <form id="cycle-jump" class="cycle-jump" novalidate>
+                        <input id="cycle-target" type="text" inputmode="numeric" enterkeyhint="go" autocomplete="off"
+                            aria-label="定位周期" title="输入周期后按回车跳转" value="1">
+                        <output id="position" for="cycle cycle-target" aria-label="已读取的总周期数"></output>
+                        <button type="submit">跳转</button>
+                    </form>
+                </div>
+                <fieldset id="speed" class="playback-speed" aria-keyshortcuts="Control+ArrowLeft Control+ArrowRight"
+                    title="Ctrl + 左右方向键切换速率">
+                    <legend class="visually-hidden">播放速率（拍/秒）</legend>
+                    <div class="rate-options">
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="1"><span>1</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="3" checked><span>3</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="10"><span>10</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="30"><span>30</span></label>
+                    </div>
+                    <span class="rate-unit" aria-hidden="true">拍/秒</span>
+                </fieldset>
+            </div>
+        </footer>
     </div>
 </main>
-<script src="vendor/preact-10.29.8.umd.js"></script>
-<script src="riscv_disasm.js"></script>
-<script src="trace_codec.js"></script>
-<script src="trace_cpi.js"></script>
-<script src="trace_view.js"></script>
+<script src="viewer/vendor/preact-10.29.8.umd.js"></script>
+<script src="lib/riscv_disasm.js"></script>
+<script src="viewer/rvt_page_store.js"></script>
+<script src="viewer/rvt_reader.js"></script>
+<script src="viewer/cpi_chart.js"></script>
+<script src="viewer/replay.js"></script>
 </body>
 </html>

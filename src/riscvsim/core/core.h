@@ -1,6 +1,7 @@
 #ifndef RISCVSIM_CORE_H
 #define RISCVSIM_CORE_H
 
+#include "branch_predictor.h"
 #include "cpu_latches.h"
 #include "xlen.h"
 #include <stdint.h>
@@ -28,6 +29,7 @@ typedef struct CoreConfig
     uint64_t stop_pc;
     int stop_pc_valid;
     int unrestricted_fetch; /* System/ELF execution may fetch anywhere allowed by MMU/PMP. */
+    BranchPredictionMode branch_prediction;
 } CoreConfig;
 
 typedef struct CoreSetup
@@ -54,6 +56,9 @@ typedef struct CoreStats
     uint64_t memory_stalls;
     uint64_t execute_stalls;
     uint64_t retired;
+    uint64_t forwarded_operands;
+    uint64_t conditional_branches;
+    uint64_t branch_mispredictions;
 } CoreStats;
 
 #if RISCV_XLEN == 64
@@ -72,6 +77,7 @@ typedef struct INCore
 {
     CoreConfig config;
     CoreStats stats;
+    BranchPredictor predictor;
 
     CPUStage fetch;
     CPUStage decode;

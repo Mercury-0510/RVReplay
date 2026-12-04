@@ -1,6 +1,8 @@
 #ifndef RISCVSIM_CLI_H
 #define RISCVSIM_CLI_H
 
+#include "core/branch_predictor.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,6 +20,7 @@ typedef struct CliConfig
     uint64_t cycles;
     uint64_t throttle; /* --throttle：每秒推进多少个模拟周期，0 = 不限速 */
     int load_base_given;
+    BranchPredictionMode branch_prediction;
 } CliConfig;
 
 typedef enum ParseResult

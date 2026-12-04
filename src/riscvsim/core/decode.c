@@ -2,10 +2,46 @@
 #include "cpu_state.h"
 #include "csr.h"
 
-static int pending(CPUStage stage, unsigned reg)
+typedef enum OperandSource
 {
-    return reg && stage.has_data && stage.latch.writes_rd &&
-           stage.latch.rd == reg;
+    OPERAND_REGISTER,
+    OPERAND_FORWARDED,
+    OPERAND_WB,
+    OPERAND_WAIT
+} OperandSource;
+
+static int pending(const CPUStage *stage, unsigned reg)
+{
+    return reg && stage->has_data && stage->latch.writes_rd && stage->latch.rd == reg;
+}
+
+static int result_in_wb(unsigned op)
+{
+    /* The SYSTEM instructions that write rd are CSR accesses. */
+    return op == OPCODE_LOAD || op == OPCODE_SYSTEM;
+}
+
+static OperandSource read_operand(const INCore *core, unsigned reg, int used, uint64_t *value)
+{
+    /* A younger producer shadows any older write to the same register. */
+    if (used && pending(&core->execute, reg))
+    {
+        unsigned op = core->execute.latch.insn & OPCODE_MASK;
+        if (result_in_wb(op) || op == OPCODE_AMO)
+            return OPERAND_WAIT;
+        *value = core->next_memory.latch.result;
+        return OPERAND_FORWARDED;
+    }
+    if (used && pending(&core->memory, reg))
+    {
+        /* WB runs before the next EX cycle and may trap before the consumer executes. */
+        if (result_in_wb(core->memory.latch.insn & OPCODE_MASK))
+            return OPERAND_WB;
+        *value = core->next_commit.latch.result;
+        return OPERAND_FORWARDED;
+    }
+    *value = reg ? rv_word(core->simcpu->regs[reg]) : 0;
+    return OPERAND_REGISTER;
 }
 
 void in_core_decode(INCore *core)
@@ -35,10 +71,7 @@ void in_core_decode(INCore *core)
         break;
     case OPCODE_JAL:
         l->writes_rd = 1;
-
-        l->imm = rv_sext(((i >> 31) << 20) | (((i >> 12) & 255) << 12) |
-                          (((i >> 20) & 1) << 11) | (((i >> 21) & 1023) << 1),
-                      21);
+        l->imm = rv_jal_offset(i);
         break;
     case OPCODE_JALR:
         use1 = l->writes_rd = 1;
@@ -47,11 +80,8 @@ void in_core_decode(INCore *core)
         break;
     case OPCODE_BRANCH:
         use1 = use2 = 1;
-
-        l->imm = rv_sext(((i >> 31) << 12) | (((i >> 7) & 1) << 11) |
-                          (((i >> 25) & 63) << 5) | (((i >> 8) & 15) << 1),
-                      13);
-        legal = f3 != 2 && f3 != 3;
+        l->imm = rv_branch_offset(i);
+        legal = rv_valid_branch_funct3(f3);
         break;
     case OPCODE_LOAD:
         use1 = l->writes_rd = 1;
@@ -156,16 +186,17 @@ void in_core_decode(INCore *core)
         l->tval = i;
     }
 
-    if (!l->exception &&
-        ((use1 && (pending(core->execute, l->rs1) || pending(core->memory, l->rs1))) ||
-         (use2 && (pending(core->execute, l->rs2) || pending(core->memory, l->rs2)))))
+    OperandSource src1 = read_operand(core, l->rs1, use1 && !l->exception, &l->rs1_value);
+    OperandSource src2 = read_operand(core, l->rs2, use2 && !l->exception, &l->rs2_value);
+    if (src1 == OPERAND_WAIT || src2 == OPERAND_WAIT)
     {
         core->stalled = 1;
         core->stats.stalls++;
         core->next_decode = core->decode;
         return;
     }
-    l->rs1_value = l->rs1 ? rv_word(core->simcpu->regs[l->rs1]) : 0;
-    l->rs2_value = l->rs2 ? rv_word(core->simcpu->regs[l->rs2]) : 0;
+    l->rs1_from_wb = src1 == OPERAND_WB;
+    l->rs2_from_wb = src2 == OPERAND_WB;
+    core->stats.forwarded_operands += (src1 != OPERAND_REGISTER) + (src2 != OPERAND_REGISTER);
     core->next_execute = out;
 }

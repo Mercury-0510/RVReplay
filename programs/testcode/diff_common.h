@@ -1,11 +1,21 @@
-/* Shared pass/fail and HTIF exit for differential programs. */
-.macro finish
+/* Each case has its own object file and local failure branch. */
+.macro finish_case done, next
+.globl \done
+\done:
+    li x31, 1
+    j \next
+fail:
+    j suite_fail
+.endm
+
+/* Shared pass/fail and HTIF exit for the suite and standalone kernel demo. */
+.macro finish failure=fail
 .globl test_done
 test_done:
     li x31, 1
     li t0, 1
     j exit_htif
-fail:
+\failure:
     li x31, -1
     li t0, 3
 exit_htif:

@@ -10,21 +10,30 @@ $(error XLEN must be 32 or 64)
 endif
 OUT ?= prebuilt/rv$(XLEN)
 FLAGS := -march=rv$(XLEN)ima_zicsr -mabi=$(ABI) -nostdlib -nostartfiles -Wl,--no-relax
-PROGRAMS := diff_smoke uart16550_echo diff_csr diff_atomic diff_traps diff_privilege diff_interrupt
-PROGRAMS += kernel_interrupt
+STANDALONE := uart16550_echo kernel_interrupt
+TEST_CASES := smoke csr atomic traps privilege interrupt
 ifeq ($(XLEN),64)
-PROGRAMS += diff_sv39
+TEST_CASES += sv39
 endif
+TEST_SOURCES := $(addprefix diff_,$(addsuffix .S,$(TEST_CASES))) diff_suite.S
+TEST_OBJECTS := $(addprefix $(OUT)/,$(TEST_SOURCES:.S=.o))
+STANDALONE_ELFS := $(addprefix $(OUT)/,$(addsuffix .elf,$(STANDALONE)))
+PROGRAMS := $(OUT)/riscv_tests.elf $(STANDALONE_ELFS)
 
-all: $(addprefix $(OUT)/,$(addsuffix .elf,$(PROGRAMS)))
+all: $(PROGRAMS)
 
-$(OUT)/%.elf: %.S link.ld diff_common.h
+$(OUT)/riscv_tests.elf: $(TEST_OBJECTS) link.ld
+	$(CROSS)gcc $(FLAGS) -T link.ld $(TEST_OBJECTS) -o $@
+
+$(STANDALONE_ELFS): $(OUT)/%.elf: $(OUT)/%.o link.ld
+	$(CROSS)gcc $(FLAGS) -T link.ld $< -o $@
+
+$(OUT)/%.o: %.S diff_common.h
 	mkdir -p $(OUT)
-	$(CROSS)gcc $(FLAGS) -c $< -o $(OUT)/$*.o
-	$(CROSS)gcc $(FLAGS) -T link.ld $(OUT)/$*.o -o $@
-	rm -f $(OUT)/$*.o
+	$(CROSS)gcc $(FLAGS) -c $< -o $@
 
 clean:
-	rm -f $(addprefix $(OUT)/,$(addsuffix .elf,$(PROGRAMS))) $(OUT)/*.o
+	rm -f $(PROGRAMS) $(OUT)/*.o
 
+.INTERMEDIATE: $(TEST_OBJECTS) $(STANDALONE_ELFS:.elf=.o)
 .PHONY: all clean

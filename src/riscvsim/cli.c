@@ -17,7 +17,7 @@
 
 static const char USAGE[] =
     ARCH_NAME " simulator\n"
-    "Usage: sim IMAGE [OPTIONS]\n"
+    "Usage: simulator IMAGE [OPTIONS]\n"
     "IMAGE is a matching ELF executable or a raw little-endian binary.\n"
     "\nOptions\n"
     "  --stop-pc ADDRESS|SYMBOL  Stop after the specified instruction retires.\n"
@@ -27,6 +27,7 @@ static const char USAGE[] =
     "  --disk FILE              Attach an existing raw disk image. Writes persist.\n"
     "  --disk-readonly          Attach the disk read-only.\n"
     "  --throttle CPS           Limit simulated cycles per second. Zero runs at full speed.\n"
+    "  --branch-predictor MODE  none, static, 1bit, or 2bit (default).\n"
 #if ENABLE_TRACE
     "  --trace FILE             Write compressed per-cycle state and events (.rvt).\n"
 #else
@@ -64,7 +65,8 @@ enum
     OPT_THROTTLE,
     OPT_STOP_PC,
     OPT_DISK,
-    OPT_DISK_READONLY
+    OPT_DISK_READONLY,
+    OPT_BRANCH_PREDICTOR
 };
 
 static const OptionSpec OPTION_SPECS[] = {
@@ -77,6 +79,7 @@ static const OptionSpec OPTION_SPECS[] = {
     {"--stop-pc", 1, OPT_STOP_PC},
     {"--disk", 1, OPT_DISK},
     {"--disk-readonly", 0, OPT_DISK_READONLY},
+    {"--branch-predictor", 1, OPT_BRANCH_PREDICTOR},
 };
 
 static const OptionSpec *find_option(const char *name)
@@ -97,7 +100,11 @@ static int same_file(const char *left, const char *right)
 
 ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
 {
-    *cfg = (CliConfig){.load_base = UINT32_C(0x80000000), .cycles = 100000};
+    *cfg = (CliConfig){
+        .load_base = UINT32_C(0x80000000),
+        .cycles = 100000,
+        .branch_prediction = BRANCH_PREDICT_TWO_BIT,
+    };
 
     for (int i = 1; i < argc; i++)
     {
@@ -137,6 +144,22 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
             break;
         case OPT_DISK_READONLY:
             cfg->disk_readonly = 1;
+            break;
+        case OPT_BRANCH_PREDICTOR:
+            if (!strcmp(value, "none"))
+                cfg->branch_prediction = BRANCH_PREDICT_NONE;
+            else if (!strcmp(value, "static"))
+                cfg->branch_prediction = BRANCH_PREDICT_STATIC;
+            else if (!strcmp(value, "1bit"))
+                cfg->branch_prediction = BRANCH_PREDICT_ONE_BIT;
+            else if (!strcmp(value, "2bit"))
+                cfg->branch_prediction = BRANCH_PREDICT_TWO_BIT;
+            else
+            {
+                fprintf(stderr, "invalid --branch-predictor: %s (use none, static, 1bit, or 2bit)\n",
+                        value);
+                return PARSE_ERROR;
+            }
             break;
         case OPT_BASE:
             if (cli_parse_number(value, &parsed) || parsed > RV_MASK)

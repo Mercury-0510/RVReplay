@@ -1,7 +1,7 @@
 #include "diff_common.h"
 .section .text.init
-.globl _start
-_start:
+.globl test_atomic
+test_atomic:
     lla s0, cell
     li t0, -8
     sw t0, 0(s0)
@@ -44,7 +44,7 @@ _start:
     ld t4, 0(s0)
     bne t4, t1, fail
 #endif
-    finish
+    finish_case test_atomic_done, test_traps
 .section .data
 .balign 8
 cell: .dword 0

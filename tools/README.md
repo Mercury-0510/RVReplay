@@ -1,41 +1,45 @@
 # 回放、反汇编与差分工具
 
-Python 脚本只依赖 Python 3 标准库；Spike 差分另需 Spike 可执行文件。先按 [README](../README.md#构建) 构建模拟器，再在项目根目录运行。以下示例使用 RV64 构建，并要求 `ENABLE_TRACE=ON`。
+工具入口是 `trace_view.html`、`disasm.py` 和 `spike_compare.py`。`viewer/` 放回放脚本、样式和浏览器依赖，`lib/` 放共用反汇编与 Python RVT 读取模块。
+
+Python 脚本使用标准库，差分工具另需 Spike 可执行文件。回放和差分示例使用开启 `ENABLE_TRACE` 的 RV64 模拟器。 [构建说明](../README.md#构建)
 
 ## CPU 数据通路回放
 
-`--trace FILE` 把每拍的流水线状态、控制寄存器和架构事件写入 RVT 无损压缩文件。采集端对字段分列，使用差分变长整数编码，再对数据流做 gzip 压缩。 [RVT 文件格式](../docs/trace-format.md)
+`--trace FILE` 把每拍的流水线状态、控制寄存器和架构事件写入 RVT 无损压缩文件。采集端对字段分列，使用差分变长整数编码，再对数据流做 gzip 压缩。
 
 ```bash
-mkdir -p out
-./build/sim programs/testcode/prebuilt/rv64/diff_smoke.elf \
-  --stop-pc test_done --trace out/cpu-trace.rvt
+mkdir -p out/traces
+./build/simulator programs/testcode/prebuilt/rv64/riscv_tests.elf \
+  --stop-pc test_smoke_done --trace out/traces/cpu-trace.rvt
 ```
 
-在浏览器直接打开 `tools/trace_view.html`，点击「轨迹 RVT」选择 `out/cpu-trace.rvt`。使用支持 `DecompressionStream` 的浏览器即可离线解码。播放速度以每秒显示的模拟周期数计。拖动时间轴、点击单步按钮或用左右方向键切换周期时，播放会暂停。
+在浏览器直接打开 `tools/trace_view.html`，点击「导入轨迹」选择 `out/traces/cpu-trace.rvt`。使用支持 `CompressionStream` 和 `DecompressionStream` 的浏览器即可离线回放。回放页固定在一个视口内，汇编、寄存器等可在各自面板内滚动。窄屏或矮窗口用标签切换面板。底栏输入已读取的周期号，回车或点击「跳转」可暂停并定位。速率可直接选择每秒 1、3、10 或 30 拍，也可按 Ctrl+← 或 Ctrl+→ 降低或提高一档。鼠标点击控件后，空格仍用于播放或暂停，左右方向键用于逐拍查看。通过 Tab 选中控件后可用键盘操作该控件，输入框编辑也保留原有按键。
 
-汇编窗口先显示轨迹中出现的指令。选取「镜像」可补全 ELF 可执行段或裸镜像的反汇编。裸镜像的首地址取自轨迹的首拍 PC。窗口用 IF、ID、EX、MEM、WB 标记本拍各级的指令。自动跟随默认定位到 IF，点选流水段后跟随该段。取消「自动跟随」可以边播放边滚动浏览。寄存器、锁存值和写回值按 RV32 或 RV64 位宽切换为十六进制、有符号十进制或无符号十进制。地址和机器码采用十六进制。
+汇编窗口先显示轨迹中出现的指令。「导入镜像」可补全 ELF 可执行段或裸镜像的反汇编。裸镜像的首地址取自轨迹的首拍 PC。窗口用 IF、ID、EX、MEM、WB 标记本拍各级的指令。自动跟随默认定位到 IF，点选流水段后跟随该段。取消「自动跟随」可以边播放边滚动浏览。寄存器、锁存值和写回值按 RV32 或 RV64 位宽切换为十六进制、有符号十进制或无符号十进制。地址和机器码采用十六进制。
 
 每条记录描述一个周期。IF 显示本拍取指，ID、EX、MEM、WB 显示在该拍处理或保留的指令，阶段箭头显示时钟边沿的实际传递。结构图里的 PC 是本拍开始的待取指地址，点选 IF 可对照下一拍的 PC。寄存器堆显示该拍写回后的值。普通 load/store 在 WB 执行实际存取，原子操作在 MEM 执行。
 
-导入轨迹时默认不选中流水段。点击流水段可在汇编下方查看锁存值和指令细节，点击空白处可清除选中并收起详情。面板内可滚动，整数寄存器固定排在流水线下方。
+导入轨迹时默认不选中流水段。点击流水段打开详情弹窗，字段可分列浏览。点击弹窗外部、点击「关闭」或按 Esc 均可返回。
 
 流水段和汇编标记用绿色表示前进或退休，珊瑚红表示空闲，琥珀色表示停顿，蓝色表示保留，紫色表示冲刷，深红表示陷阱。蓝色描边标出所选流水段，绿色高亮标出本拍写回的整数寄存器。流水线下方显示本拍停顿或冲刷的原因。
 
-CPI 曲线显示滑动窗口的「周期数 ÷ 退休指令数」。导入时按轨迹总周期数选择窗口，例如 10 万拍选 100 拍，100 万拍选 1000 拍。可在图上方手动修改，点击「自动」恢复按长度选择。窗口为 N 拍时，横轴从第 N+1 拍开始，使用相隔 N 拍的两条记录计算退休数差值。概览从导入时计算的摘要中保留分段峰谷，放大后可查看逐拍曲线。当前拍的读数保留两位小数，窗口内没有指令退休时显示为「—」。
+CPI 曲线显示滑动窗口的「周期数 ÷ 退休指令数」。按轨迹总周期数选择窗口，例如 10 万拍选 100 拍，100 万拍选 1000 拍。可在图上方手动修改，点击「自动」恢复按长度选择。窗口为 N 拍时，横轴从第 N+1 拍开始，使用相隔 N 拍的两条记录计算退休数差值。长轨迹的概览使用分段采样，放大后可查看逐拍曲线。当前拍的读数保留两位小数，窗口内没有指令退休时显示为「—」。
 
-在图上滚动鼠标滚轮或点击「+」「−」可缩放时间轴。放大后可拖动图面或下方的滚动条平移，「全览」恢复完整范围。勾选「跟随当前拍」后，当前拍移出视窗时会自动平移。窗口未满时，游标停在图表左侧。点击图中可跳到对应周期。纵轴随可见 CPI 范围调整刻度，拖动图下沿的手柄可改变图高。
+图下滑条表示完整的 CPI 时间范围。拖动滑块两端可缩放，另一端保持固定。拖动中段或图面可平移，双击滑条恢复全览。按住 Shift 再拖动可细调，也可以用 Tab 聚焦手柄后按方向键微调。勾选「跟随当前拍」后，当前拍移出视窗时会自动平移。窗口未满时，游标停在图表左侧。悬停可查看对应拍的 CPI，点击图中可跳转。图表高度随窗口布局设定，纵轴随可见 CPI 范围调整刻度。
 
-控制状态包括 CSR、中断信号、设备时间和 LR/SC 保留状态。页面可展开 CSR 明细，圆点标记相对上一拍变化的值。RV64 还显示 `satp` 的 Sv39 根页表地址和 TLB 世代。
+控制面板显示当前特权级、设备时间和 LR/SC 保留状态。仅当前特权级使用浅色高亮，U、S、M 分别对应浅绿、浅蓝、浅紫。中断矩阵用指示灯区分硬件线、待处理位和使能位。CSR 面板在有变化时高亮，顶部列出本拍全部变化的寄存器。收起「全部 CSR」后仍可跟踪变化。点击寄存器名可暂停并定位到这一行。悬停在寄存器、位域和中断缩写上可查看全称。RV64 还显示 `satp` 的 Sv39 根页表地址和 TLB 世代。
 
-RVT1 的 gzip 外层会在导入时完整解压。回放保留二进制数据和块索引，按需展开当前查看的数据块，并用索引恢复寄存器和退休计数。长程序可用 `--max-cycles` 限定采集周期数。
+RVT2 保存采集时选用的分支预测策略，`simulator` 默认使用 `2bit`。使用 `1bit` 或 `2bit` 时，状态机显示最近在 WB 退休的分支所用的表项和值。分支退休当拍，按计数器更新前后的值高亮对应箭头，实际跳转用绿、不跳用红。计数器饱和时高亮自环。点击「预测表」可打开 256 格染色表，查看当前周期结束后各项的值。绿、红分别表示预测跳转、不跳，两位计数器的强状态颜色更深。蓝框标出状态机正在显示的那一格。回放从 WB 退休记录还原预测表。命中率按已退休的条件分支计算。点击流水段可查看取指时读到的计数器、预测地址、实际地址或退休时的更新。
+
+RVT1 和 RVT2 都使用一条连续的 gzip 流。回放页从文件开头顺序解压，首批周期就绪后即可播放，时间轴会随读取进度扩展。已读的数据分段压缩缓存，跳转时按需解压对应段。页面优先使用浏览器的本地 IndexedDB 缓存，浏览器限制存储时使用压缩内存缓存。完整 CPI 概览在轨迹读完后生成。
 
 ## 命令行反汇编
 
-`disasm.py` 逐行打印地址、机器码和汇编。ELF 位宽从文件头读取，裸镜像可以指定 `--xlen` 和 `--base`。浏览器和命令行共用 `riscv_disasm.js` 里的指令表。
+`disasm.py` 逐行打印地址、机器码和汇编。ELF 位宽从文件头读取，裸镜像可以指定 `--xlen` 和 `--base`。浏览器和命令行共用 [`lib/riscv_disasm.js`](lib/riscv_disasm.js) 里的指令表。
 
 ```bash
-python3 tools/disasm.py programs/testcode/prebuilt/rv64/diff_smoke.elf
+python3 tools/disasm.py programs/testcode/prebuilt/rv64/riscv_tests.elf
 python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 ```
 
@@ -51,52 +55,40 @@ python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 
 原子操作也记录内存写入，LR 和失败的 SC 不产生写掩码。中断的 `cause` 最高位按客户机 XLEN 设置。周期数不参与差分。
 
-只运行整数冒烟测试：
+默认运行匹配模拟器位宽的 `riscv_tests.elf`，一次完成 RV32 六组或 RV64 七组用例。
 
 ```bash
 python3 tools/spike_compare.py
 ```
 
-运行全部差分（RV32 六组，RV64 七组）：
+`--sim` 默认为 `build/simulator`，Spike 从 `PATH` 查找，也可用 `--spike` 指定。Spike 需要以 `--enable-commitlog` 构建。`--suite` 显式选择默认的完整测试。
 
-```bash
-python3 tools/spike_compare.py --sim build/sim --suite
-```
-
-脚本从模拟器 `--help` 自动识别 RV32/RV64，并选择匹配的预编译 ELF。`--sim` 默认为 `build/sim`，Spike 从 `PATH` 查找，也可用 `--spike` 指定；Spike 需要以 `--enable-commitlog` 构建。
-
-| 程序 | 当前覆盖 |
+| 用例入口 | 当前覆盖 |
 | --- | --- |
-| `diff_smoke` | 部分整数运算、乘除法、分支与普通访存 |
-| `diff_csr` | CSRRW/CSRRS/CSRRC 及立即数形式、零源不写、`mscratch`/`sscratch` 读回 |
-| `diff_atomic` | 九种 AMO、LR/SC 成功与失败、aq/rl；RV32 的 `.W` 和 RV64 的 `.W/.D` |
-| `diff_traps` | M 模式 ECALL、EBREAK、只读 CSR 非法写、load 访问异常及地址未对齐；检查 cause/epc/tval 并 MRET 返回 |
-| `diff_privilege` | M→S→U、S ECALL→M→S、U ECALL 委托到 S 并 SRET 返回、U 访问 M CSR 进入 M；配置 PMP 允许 S/U 访存 |
-| `diff_interrupt` | MTIP 已待决但全局屏蔽、MRET 开启中断、检查恢复 PC/cause/tval、清除待决条件并返回 |
-| `diff_sv39`（仅 RV64） | 内核 1 GiB/用户 4 KiB 映射、ELF 代码区外取指、U 模式访存与 LR/SC/AMO、ECALL 委托、页表切换和 load page fault |
+| `test_smoke` | 部分整数运算、乘除法、分支与普通访存 |
+| `test_csr` | CSRRW/CSRRS/CSRRC 及立即数形式、零源不写、`mscratch`/`sscratch` 读回 |
+| `test_atomic` | 九种 AMO、LR/SC 成功与失败、aq/rl、RV32 的 `.W` 和 RV64 的 `.W/.D` |
+| `test_traps` | M 模式 ECALL、EBREAK、只读 CSR 非法写、load 访问异常及地址未对齐，检查 cause/epc/tval 并 MRET 返回 |
+| `test_privilege` | M→S→U、S ECALL→M→S、U ECALL 委托到 S 并 SRET 返回、U 访问 M CSR 进入 M、PMP 允许 S/U 访存 |
+| `test_interrupt` | MTIP 已待决但全局屏蔽、MRET 开启中断、检查恢复 PC/cause/tval、清除待决条件并返回 |
+| `test_sv39`（仅 RV64） | 内核 1 GiB/用户 4 KiB 映射、ELF 代码区外取指、U 模式访存与 LR/SC/AMO、ECALL 委托、页表切换和 load page fault |
 
-每个程序都包含结果检查；失败会进入失败退出路径。模拟器停在 `test_done`，Spike 通过 `tohost` 握手退出。参考事件独立从 Spike 的 `-l --log-commits` 日志解析，严格检查复位 PC 序列、事件格式、终点出现次数和事件总数，逐条比较 PC、机器码、特权级、寄存器/内存结果及异常/中断信息。比较结束后还会篡改一次寄存器写回，确认比较器能检出错误。未知日志格式会报错。
+每个用例检查自己的结果，并在通过后到达 `test_<用例>_done`，例如 `test_smoke_done`。整套通过后，模拟器停在 `test_done`，Spike 通过 `tohost` 握手退出。参考事件独立从 Spike 的 `-l --log-commits` 日志解析，严格检查复位 PC 序列、事件格式、终点出现次数和事件总数，逐条比较 PC、机器码、特权级、寄存器/内存结果及异常/中断信息。比较结束后还会篡改一次寄存器写回，确认比较器能检出错误。未知日志格式会报错。
 
 CSR 语义通过寄存器读回、异常处理中的 CSR 读取和程序断言检查；目前不直接比较完整 CSR 快照或 Spike 的所有隐式 CSR 写日志。CSR 写日志用于恢复返回指令后的特权级上下文。用例不读取 `cycle`/`time` 等受时间模型影响的计数器，也不覆盖完整 WARL 行为、多核、PLIC 或 UART 中断。
 
-Sv39 用例的提交访存地址保持为 VA。为兼容参考模型的 A/D 处理方式，差分镜像预置 A/D；硬件自动更新、大页与权限边界、PMP/PMA 和取指/store 缺页等由独立 C 测试验证，见 [Sv39 设计与验证](../docs/sv39.md)。
+Sv39 用例的提交访存地址保持为 VA。为兼容参考模型的 A/D 处理方式，差分用例预置 A/D 位。硬件自动更新、大页与权限边界、PMP/PMA 和取指或写入缺页由独立 C 测试验证。 [MMU 回归测试](../tests/test_mmu.c)
 
 机器定时中断用例将 `mtimecmp` 设为 0，再通过 MRET 在清空流水线的边界恢复全局中断使能，使两边都在同一条客户机指令之前处理中断；不要求模拟器与 Spike 的定时器频率相同。任意运行中的异步中断注入仍需另行设计对齐机制。
 
-单独运行指定程序：
+`--elf` 可指定其他具有 `test_done`、`tohost` 和 `fromhost` 符号的测试 ELF。
 
-```bash
-python3 tools/spike_compare.py --sim build/sim --elf programs/testcode/prebuilt/rv64/diff_atomic.elf
-```
+以 RV64 为例，轨迹写入 `out/traces/spike/rv64/riscv_tests/dut.rvt`，Spike 日志、参考事件和 `run.json` 写入 `out/spike/rv64/riscv_tests/`。使用 `--out DIR` 时，轨迹和日志都放在 `DIR/rv64/riscv_tests/`。重复运行会更新对应文件。
 
-RV32 用 `RISCV_XLEN=32` 构建模拟器后运行相同的 `--suite` 命令即可，或用 `--elf` 指定 `prebuilt/rv32/` 中的程序。`--suite` 与 `--elf` 不能同时使用。
+CTest 中的 `tools` 组检查解析器、负向比较和这些预编译程序的运行，无需安装 Spike。真实 Spike 差分需手动执行上述脚本；构建和测试命令见 [README](../README.md#测试)。
 
-默认产物根目录为 `out/spike/`，可用 `--out` 修改。单程序和完整套件均使用 `<根目录>/rv32|rv64/<程序名>/` 的布局，例如 `out/spike/rv64/diff_atomic/`。每个程序目录包含模拟器事件、Spike 原始日志、解析后的参考事件和 `run.json` 结果统计；重复运行更新同一目录。参数见 `python3 tools/spike_compare.py --help`。
-
-CTest 中的 `tools` 组检查解析器、负向比较和这些预编译程序的运行，无需安装 Spike。真实 Spike 差分需手动执行上述脚本；构建和测试命令见 [README](../README.md#运行与测试)。
-
-`kernel_interrupt.elf` 是两种位宽共用的中断调度演示，由 CTest 验证 MTIP→SSIP、S 模式任务交替运行和 UART→PLIC→SEIP 回显，不加入 Spike 的异步时间对齐差分。运行方式、设备语义和边界见 [内核中断](../docs/interrupts.md)。
+`kernel_interrupt.elf` 是两种位宽共用的中断调度演示，由 CTest 验证 MTIP→SSIP、S 模式任务交替运行和 UART→PLIC→SEIP 回显。 [演示源码](../programs/testcode/kernel_interrupt.S)
 
 ## xv6 构建补丁
 
-[rv64ima.patch](../programs/xv6/rv64ima.patch) 将固定 xv6 的内核、汇编和用户程序统一为 RV64IMA、CSR/FENCE.I 扩展和 LP64 ABI，补充 VirtIO MMIO 的 VERSION_1 特性协商，并把启动时的空闲页处理缩减为建立空闲链表。补丁应用和升级见 [启动验收](../docs/xv6-console.md)。
+预编译内核和磁盘镜像的运行方式见 [README](../README.md#启动-xv6)。补丁的固定版本和改动见 [xv6 补丁说明](../programs/xv6/README.md)。
