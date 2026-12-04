@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CPU 回放 · riscv-sim</title>
+<link rel="stylesheet" href="viewer/replay.css">
+</head>
+<body>
+<main>
+    <header class="top">
+        <div class="group">
+            <h1>CPU 回放</h1>
+            <span class="architecture mono" id="arch"></span>
+            <p id="import-status" class="muted" role="status">选择模拟器生成的轨迹开始回放。</p>
+        </div>
+        <div class="imports" role="group" aria-label="本地文件">
+            <button id="open-trace" class="import-action" type="button">导入轨迹</button>
+            <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
+            <input id="trace-file" type="file" accept=".rvt" hidden>
+            <input id="image-file" type="file" hidden>
+        </div>
+    </header>
+    <div id="replay" hidden>
+        <div id="workspace" class="workspace" data-view="inspector">
+            <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="回放面板">
+                <button type="button" role="tab" data-view="inspector" aria-controls="inspector-panel" aria-selected="true">流水线</button>
+                <button type="button" role="tab" data-view="listing" aria-controls="listing-panel" aria-selected="false" tabindex="-1">汇编</button>
+                <button type="button" role="tab" data-view="predictor" aria-controls="branch-prediction" aria-selected="false" tabindex="-1" hidden>分支预测</button>
+                <button type="button" role="tab" data-view="control" aria-controls="control-panel" aria-selected="false" tabindex="-1">控制状态</button>
+                <button type="button" role="tab" data-view="cpi" aria-controls="cpi-chart" aria-selected="false" tabindex="-1">CPI</button>
+            </div>
+            <section id="cpi-chart" class="cpi-panel" data-panel="cpi" role="tabpanel" aria-labelledby="cpi-title">
+                <div class="section-head">
+                    <div class="cpi-summary">
+                        <h2 id="cpi-title" title="Cycles Per Instruction · 每条指令的平均周期数">CPI</h2>
+                        <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
+                        <span id="cpi-sample" class="cpi-sample muted mono"></span>
+                    </div>
+                    <div class="cpi-window-controls">
+                        <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
+                        <button id="cpi-auto" type="button" aria-label="自动选择 CPI 窗口" title="按轨迹长度选择窗口" disabled>自动</button>
+                        <label class="follow"><input id="cpi-follow" type="checkbox">跟随当前拍</label>
+                    </div>
+                </div>
+                <div class="cpi-plot">
+                    <canvas id="cpi-plot" role="img" aria-label="按周期显示窗口 CPI 的折线图" title="点击跳转，拖动平移"></canvas>
+                    <span id="cpi-pending" class="cpi-pending muted"></span>
+                    <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
+                    <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
+                    <span id="cpi-hover" class="cpi-hover" aria-hidden="true" hidden></span>
+                </div>
+                <div class="cpi-navigation">
+                    <div id="cpi-navigator" role="group" aria-label="CPI 时间轴"
+                        title="拖动两端缩放，拖动中间平移，双击返回全览">
+                        <div id="cpi-viewport">
+                            <button id="cpi-range-start" class="cpi-range-edge" role="slider" type="button"
+                                aria-label="可见范围起点" disabled></button>
+                            <button id="cpi-range-pan" role="slider" type="button" aria-label="平移可见范围" disabled></button>
+                            <button id="cpi-range-end" class="cpi-range-edge" role="slider" type="button"
+                                aria-label="可见范围终点" disabled></button>
+                        </div>
+                        <span id="cpi-overview-cursor" aria-hidden="true" hidden></span>
+                    </div>
+                </div>
+            </section>
+
+            <section id="listing-panel" class="listing" data-panel="listing" role="tabpanel" aria-labelledby="program-title">
+                <div class="section-head">
+                    <div class="group">
+                        <h2 id="program-title">汇编</h2>
+                        <span id="program-source" class="muted"></span>
+                    </div>
+                    <label class="follow"><input type="checkbox" id="follow" checked>自动跟随</label>
+                </div>
+                <div id="program-scroll" class="program-scroll" role="region" aria-labelledby="program-title" tabindex="0">
+                    <div class="program-head" aria-hidden="true"><span>阶段</span><span>地址</span><span>指令</span></div>
+                    <div id="program-space" class="program-space">
+                        <div id="program-rows" class="program-rows" role="list" aria-label="反汇编指令"></div>
+                    </div>
+                </div>
+            </section>
+
+            <div id="inspector-panel" class="inspector" data-panel="inspector" role="tabpanel" aria-labelledby="pipeline-title">
+                <section aria-labelledby="pipeline-title">
+                    <div class="section-head pipeline-head">
+                        <h2 id="pipeline-title">流水线</h2>
+                        <p class="readout" id="machine"></p>
+                    </div>
+                    <div class="cpu" role="region" aria-label="CPU 五级流水线" tabindex="0">
+                        <div class="diagram">
+                            <div id="pc-feedback" class="feedback pc-feedback"><span>重定向至 PC</span></div>
+                            <div id="pipeline" class="pipeline"></div>
+                            <div id="wb-feedback" class="feedback writeback-feedback"><span>WB → 寄存器堆</span></div>
+                        </div>
+                    </div>
+                    <div class="pipeline-message">
+                        <p id="pipeline-notice" class="pipeline-notice" hidden></p>
+                    </div>
+                </section>
+                <section class="register-panel" aria-labelledby="register-title">
+                    <div class="section-head">
+                        <h2 id="register-title">整数寄存器</h2>
+                        <label class="group number-format">数值
+                            <select id="number-format">
+                                <option value="hex">十六进制</option>
+                                <option value="signed">有符号十进制</option>
+                                <option value="unsigned">无符号十进制</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="registers" id="registers" role="region" aria-labelledby="register-title" tabindex="0"></div>
+                </section>
+            </div>
+            <section id="branch-prediction" class="branch-panel" data-panel="predictor" role="tabpanel" aria-label="分支预测" hidden></section>
+            <section id="control-panel" class="control-panel" data-panel="control" role="tabpanel" aria-labelledby="control-title">
+                <div class="control-layout">
+                    <div class="control-overview">
+                        <h2 id="control-title">控制状态</h2>
+                        <div id="control-facts" class="control-state"></div>
+                    </div>
+                    <section id="csr-panel" class="csr-panel" aria-label="控制与状态寄存器">
+                        <div class="csr-change-bar">
+                            <span class="csr-change-label">本拍变化</span>
+                            <div id="csr-changes" role="group" aria-label="变化的寄存器"></div>
+                        </div>
+                        <details id="csr-details" class="csr-details" open>
+                            <summary title="Control and Status Registers · 控制与状态寄存器">全部 CSR</summary>
+                            <div class="csr-scroll" role="region" aria-label="CSR 明细" tabindex="0">
+                                <table class="csr-table" aria-label="控制与状态寄存器">
+                                    <thead><tr><th scope="col">寄存器</th><th scope="col">值</th><th scope="col">位域与含义</th></tr></thead>
+                                    <tbody id="csr-rows"></tbody>
+                                </table>
+                            </div>
+                        </details>
+                    </section>
+                </div>
+            </section>
+        </div>
+        <dialog id="stage-details" class="replay-dialog stage-details" aria-labelledby="stage-details-title">
+            <header class="dialog-head">
+                <h2 id="stage-details-title" tabindex="-1" autofocus>流水段详情</h2>
+                <code id="detail-title" class="detail-instruction"></code>
+                <form method="dialog"><button id="close-stage-details" aria-label="关闭流水段详情">关闭</button></form>
+            </header>
+            <div id="detail-scroll" class="detail-scroll" role="region" aria-labelledby="detail-title" tabindex="0">
+                <dl class="facts" id="facts"></dl>
+            </div>
+        </dialog>
+        <dialog id="branch-table-dialog" class="replay-dialog branch-table-dialog" aria-labelledby="branch-table-title">
+            <header class="dialog-head">
+                <h2 id="branch-table-title" tabindex="-1" autofocus>分支预测表</h2>
+                <code id="branch-table-current" class="detail-instruction"></code>
+                <form method="dialog"><button id="close-branch-table" aria-label="关闭分支预测表">关闭</button></form>
+            </header>
+            <div id="branch-table" class="branch-table-body" role="region" aria-label="256 个预测表项" tabindex="0"></div>
+        </dialog>
+        <footer id="playback-dock" class="playback-dock">
+            <div class="playback-controls" role="group" aria-label="周期播放">
+                <div class="group transport">
+                    <button type="button" id="previous" aria-keyshortcuts="ArrowLeft">上一拍</button>
+                    <button type="button" id="play" aria-keyshortcuts="Space" title="播放 / 暂停（空格）">播放</button>
+                    <button type="button" id="next" aria-keyshortcuts="ArrowRight">下一拍</button>
+                </div>
+                <div class="group scrubber">
+                    <label for="cycle">周期</label>
+                    <input id="cycle" type="range" min="1" value="1">
+                    <form id="cycle-jump" class="cycle-jump" novalidate>
+                        <input id="cycle-target" type="text" inputmode="numeric" enterkeyhint="go" autocomplete="off"
+                            aria-label="定位周期" title="输入周期后按回车跳转" value="1">
+                        <output id="position" for="cycle cycle-target" aria-label="已读取的总周期数"></output>
+                        <button type="submit">跳转</button>
+                    </form>
+                </div>
+                <fieldset id="speed" class="playback-speed" aria-keyshortcuts="Control+ArrowLeft Control+ArrowRight"
+                    title="Ctrl + 左右方向键切换速率">
+                    <legend class="visually-hidden">播放速率（拍/秒）</legend>
+                    <div class="rate-options">
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="1"><span>1</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="3" checked><span>3</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="10"><span>10</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="30"><span>30</span></label>
+                    </div>
+                    <span class="rate-unit" aria-hidden="true">拍/秒</span>
+                </fieldset>
+            </div>
+        </footer>
+    </div>
+</main>
+<script src="viewer/vendor/preact-10.29.8.umd.js"></script>
+<script src="lib/riscv_disasm.js"></script>
+<script src="viewer/rvt_page_store.js"></script>
+<script src="viewer/rvt_reader.js"></script>
+<script src="viewer/cpi_chart.js"></script>
+<script src="viewer/replay.js"></script>
+</body>
+</html>
