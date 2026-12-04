@@ -971,6 +971,7 @@ cycleJump.addEventListener('submit', event => {
         return;
     }
     resetCycleTarget();
+    cycleTarget.blur();
     seek(target);
 });
 
@@ -982,30 +983,44 @@ function stepPlaybackRate(direction) {
     if (speedControl.contains(document.activeElement)) rate.focus({preventScroll: true});
 }
 
+// Clicking keeps playback shortcuts available. Tab opts back into control navigation.
+let pointerPlaybackKeys = false;
+const supportsOpenSelect = CSS.supports('selector(select:open)');
+document.addEventListener('pointerdown', () => { pointerPlaybackKeys = true; }, {capture: true});
 document.addEventListener('keydown', event => {
     const {key, target} = event;
+    if (key === 'Tab') {
+        pointerPlaybackKeys = false;
+        return;
+    }
     if (!trace || event.defaultPrevented || event.isComposing ||
         event.altKey || event.metaKey || event.shiftKey) return;
     const direction = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : 0;
+    if (!direction && (key !== ' ' || event.ctrlKey)) return;
+    if (target instanceof HTMLElement &&
+        (target.isContentEditable || target.matches('textarea, input[type="text"], input[type="number"]'))) return;
+    if (target instanceof HTMLSelectElement &&
+        (!pointerPlaybackKeys || (supportsOpenSelect && target.matches(':open')))) return;
+
     if (event.ctrlKey) {
-        if (!direction || (target instanceof HTMLElement && (target.isContentEditable ||
-            target.matches('select, textarea, input:not([type="range"], [type="radio"], [type="checkbox"])')))) return;
         event.preventDefault();
+        event.stopPropagation();
         stepPlaybackRate(direction);
         return;
     }
-    if (target instanceof HTMLElement &&
-        (target.isContentEditable || target.matches('input, select, textarea, [role="slider"], [role="region"][tabindex]'))) return;
+    if (!pointerPlaybackKeys && target instanceof Element) {
+        if (target.matches('input, [role="slider"], [role="tab"], [role="region"][tabindex]')) return;
+        if (key === ' ' && target.closest('button, summary, a[href]')) return;
+    }
 
+    event.preventDefault();
+    event.stopPropagation();
     if (key === ' ') {
-        if (target instanceof Element && target.closest('button, summary, a[href]')) return;
-        event.preventDefault();
         if (!event.repeat) togglePlayback();
-    } else if (direction) {
-        event.preventDefault();
+    } else {
         seek(cycle + direction);
     }
-});
+}, {capture: true});
 previous.addEventListener('click', () => seek(cycle - 1));
 next.addEventListener('click', () => seek(cycle + 1));
 play.addEventListener('click', togglePlayback);
