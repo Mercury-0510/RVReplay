@@ -85,7 +85,7 @@ def build_bundle(elf, output, root, prefix, aliases, addr2line):
         raise ValueError('需要带调试信息的 RISC-V ELF')
     xlen = 32 if data[4] == 1 else 64
     segments = []
-    for address, offset, size in sorted(executable_ranges(data, xlen)):
+    for address, offset, size in sorted(executable_ranges(data, xlen, allow_shared=True)):
         start = (address + 3) & ~3
         length = (address + size - start) & ~3
         if length > 0:

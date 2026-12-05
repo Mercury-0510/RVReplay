@@ -8,6 +8,8 @@ const imageInput = byId('image-file');
 const imageButton = byId('open-image');
 const sourceInput = byId('source-file');
 const sourceButton = byId('open-source');
+const userSourceInput = byId('user-source-files');
+const userSourceButton = byId('open-user-source');
 const importStatus = byId('import-status');
 const pipeline = byId('pipeline');
 const registers = byId('registers');
@@ -149,6 +151,7 @@ let programView;
 let programImage;
 let xlen = 0;
 let importController;
+let userSourceController;
 let cycleRequest;
 let overviewController;
 let csrRequest;
@@ -1122,8 +1125,14 @@ document.addEventListener('keydown', event => {
         pointerPlaybackKeys = false;
         return;
     }
-    if (!trace || event.defaultPrevented || event.isComposing ||
-        event.altKey || event.metaKey || event.shiftKey) return;
+    if (!trace || event.defaultPrevented || event.isComposing || event.altKey || event.metaKey) return;
+    const zoom = key === '+' || key === '=' ? 1 : key === '-' ? -1 : 0;
+    if (zoom && !event.ctrlKey && target instanceof HTMLElement && !target.isContentEditable &&
+        !target.closest('input, textarea, select, dialog') && cpiChart.zoomFromPlayhead(zoom)) {
+        event.preventDefault();
+        return;
+    }
+    if (event.shiftKey) return;
     const direction = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : 0;
     if (!direction && (key !== ' ' || event.ctrlKey)) return;
     if (target instanceof HTMLElement &&
@@ -1162,6 +1171,9 @@ speedControl.addEventListener('change', () => {
 function loadTrace(loaded, name) {
     const first = readSnapshot(loaded, 1);
     overviewController?.abort();
+    userSourceController?.abort();
+    userSourceController = undefined;
+    userSourceButton.removeAttribute('aria-busy');
     void trace?.close();
     snapshot = first;
     trace = loaded;
@@ -1178,6 +1190,7 @@ function loadTrace(loaded, name) {
     programGroup.value = 'follow';
     programImageOption.hidden = true;
     sourceReplay.setBundle(null);
+    sourceReplay.setUserSources(null);
     selectListingMode('assembly');
     selected = null;
     stageDetails.close();
@@ -1240,19 +1253,42 @@ async function fetchExample(signal) {
     };
 }
 
+async function matchUserSources(source, bundles) {
+    const controller = new AbortController();
+    const {signal} = controller;
+    userSourceController = controller;
+    userSourceButton.setAttribute('aria-busy', 'true');
+    sourceReplay.setUserSources(null, true);
+    try {
+        const resolver = await matchUserSourceBundles(source, bundles, {signal});
+        if (!signal.aborted) sourceReplay.setUserSources(resolver);
+    } catch (error) {
+        if (!signal.aborted) {
+            sourceReplay.setUserSources(null);
+            reportTraceError(error);
+        }
+    } finally {
+        if (userSourceController === controller) {
+            userSourceController = undefined;
+            userSourceButton.removeAttribute('aria-busy');
+        }
+    }
+}
+
 async function importFiles(input) {
     const file = input?.files[0];
     const example = !input;
     const isTrace = example || input === traceInput;
     if (!example && (!file || (!isTrace && !trace))) return;
-    const name = example ? 'Donut 示例' : file.name;
+    const isUserSource = input === userSourceInput;
+    const name = example ? 'Donut 示例' : isUserSource ? input.files.length + ' 个用户态源码文件' : file.name;
     importController?.abort();
     const controller = new AbortController();
     const {signal} = controller;
     importController = controller;
     pause();
     exampleButton?.setAttribute('disabled', '');
-    if (isTrace) imageButton.disabled = sourceButton.disabled = true;
+    if (isTrace) imageButton.disabled = sourceButton.disabled = userSourceButton.disabled = true;
     importStatus.dataset.error = 'false';
     importStatus.textContent = (example ? '正在加载 ' : '正在读取 ') + name;
     let opened;
@@ -1279,11 +1315,26 @@ async function importFiles(input) {
         const source = opened ?? trace;
         const image = imageFile && readProgramImage(await imageFile.arrayBuffer(), imageFile.name, source);
         const bundle = sourceFile && await readSourceBundle(sourceFile, source.xlen);
+        let userBundles;
+        let userResolver;
+        if (isUserSource) {
+            const files = Array.from(input.files);
+            const mappings = files.filter(item => item.name.toLowerCase().endsWith('.rvsm'));
+            const packs = files.filter(item => !mappings.includes(item));
+            if (mappings.length > 1 || !packs.length) throw new Error('请选择源码包及至多一个映像映射文件');
+            userBundles = new Map();
+            for (const pack of packs) {
+                signal.throwIfAborted();
+                const parsed = await readSourceBundle(pack, source.xlen);
+                userBundles.set(parsed.fingerprint, parsed);
+            }
+            if (mappings.length) userResolver = await readUserSourceMappings(mappings[0], source.xlen, userBundles);
+        }
         signal.throwIfAborted();
 
         if (opened) {
             loadTrace(opened, traceFile.name);
-            imageInput.value = sourceInput.value = '';
+            imageInput.value = sourceInput.value = userSourceInput.value = '';
             void finishTrace(opened);
         }
         if (image) {
@@ -1298,6 +1349,16 @@ async function importFiles(input) {
             selectListingMode('source');
             selectWorkspaceView('listing');
         }
+        if (userBundles) {
+            userSourceInput.value = '';
+            userSourceController?.abort();
+            userSourceController = undefined;
+            userSourceButton.removeAttribute('aria-busy');
+            if (userResolver) sourceReplay.setUserSources(userResolver);
+            else void matchUserSources(source, [...userBundles.values()]);
+            selectListingMode('source');
+            selectWorkspaceView('listing');
+        }
         if (example) seek(158);
     } catch (error) {
         if (signal.aborted) return;
@@ -1309,7 +1370,7 @@ async function importFiles(input) {
         if (opened && opened !== trace) void opened.close();
         if (importController === controller) {
             exampleButton?.removeAttribute('disabled');
-            imageButton.disabled = sourceButton.disabled = !trace;
+            imageButton.disabled = sourceButton.disabled = userSourceButton.disabled = !trace;
             importController = null;
             updateTraceStatus();
         }
@@ -1323,13 +1384,16 @@ if (exampleButton) {
 byId('open-trace').addEventListener('click', () => traceInput.click());
 imageButton.addEventListener('click', () => imageInput.click());
 sourceButton.addEventListener('click', () => sourceInput.click());
+userSourceButton.addEventListener('click', () => userSourceInput.click());
 traceInput.addEventListener('change', () => importFiles(traceInput));
 imageInput.addEventListener('change', () => importFiles(imageInput));
 sourceInput.addEventListener('change', () => importFiles(sourceInput));
+userSourceInput.addEventListener('change', () => importFiles(userSourceInput));
 window.addEventListener('pagehide', event => {
     if (event.persisted) return;
     pause();
     importController?.abort();
     overviewController?.abort();
+    userSourceController?.abort();
     void trace?.close();
 });

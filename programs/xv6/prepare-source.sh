@@ -4,7 +4,6 @@ set -eu
 repo_dir=$(CDPATH= cd "$(dirname "$0")/../.." && pwd -P)
 xv6_dir="$repo_dir/out/sources/xv6"
 xv6_commit=5a1a4d45a44cfba61c0343a2d99c73c3c1790457
-xv6_patch="$repo_dir/programs/xv6/rv64ima.patch"
 
 mkdir -p "$repo_dir/out/sources"
 if [ ! -e "$xv6_dir" ]; then
@@ -18,9 +17,10 @@ if [ ! -e "$xv6_dir/.git" ] ||
     exit 1
 fi
 
-if git -C "$xv6_dir" apply --reverse --check "$xv6_patch" 2>/dev/null; then
-    printf 'xv6 补丁已应用，复用已有源码。\n'
-else
-    git -C "$xv6_dir" apply "$xv6_patch"
-fi
+for patch in rv64ima.patch trampoline-dwarf.patch; do
+    patch_path="$repo_dir/programs/xv6/$patch"
+    if ! git -C "$xv6_dir" apply --reverse --check "$patch_path" 2>/dev/null; then
+        git -C "$xv6_dir" apply "$patch_path"
+    fi
+done
 printf 'xv6 源码位于 %s\n' "$xv6_dir"

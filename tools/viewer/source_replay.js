@@ -86,25 +86,108 @@ async function readSourceBundle(file, xlen) {
 
     let lastRange;
     let lastSegment;
-    function lookup(pc, insn) {
-        let target = BigInt(pc);
-        if (target % 4n) return null;
+    function linkedAddress(target) {
         const alias = aliases.length ? sourceIntervalAt(aliases, target) : null;
-        if (alias) target = alias.linked + (target - alias.start);
-        if (!lastRange || target < lastRange.start || target >= lastRange.end) {
-            lastRange = sourceIntervalAt(ranges, target);
-        }
-        if (!lastRange) return null;
+        return alias ? alias.linked + target - alias.start : target;
+    }
+
+    function matches(target, insn) {
+        if (target & 3n) return false;
         if (!lastSegment || target < lastSegment.start || target >= lastSegment.end) {
             lastSegment = sourceIntervalAt(segments, target);
         }
-        if (!lastSegment || lastSegment.code.getUint32(Number(target - lastSegment.start), true) !== Number(insn)) {
-            return null;
-        }
-        return lastRange.locations;
+        return Boolean(lastSegment && lastSegment.code.getUint32(Number(target - lastSegment.start), true) === insn);
     }
 
-    return {image: index.image, fingerprint: index.sha256, lookup};
+    function lookupLinked(target, insn) {
+        if (!lastRange || target < lastRange.start || target >= lastRange.end) {
+            lastRange = sourceIntervalAt(ranges, target);
+        }
+        return lastRange && matches(target, insn) ? lastRange.locations : null;
+    }
+
+    return {
+        image: index.image, fingerprint: index.sha256,
+        matches: (pc, insn) => matches(linkedAddress(pc), insn),
+        lookup: (pc, insn) => lookupLinked(linkedAddress(BigInt(pc)), Number(insn)),
+        lookupLinked
+    };
+}
+
+async function matchUserSourceBundles(trace, bundles, {signal} = {}) {
+    const runs = new Map();
+    let candidates;
+    let firstPc;
+    let distinct;
+    await trace.scanUserRuns((pc, insn) => {
+        if (!candidates) {
+            candidates = bundles.slice();
+            firstPc = pc;
+        }
+        distinct ||= pc !== firstPc;
+        for (let index = candidates.length - 1; index >= 0; index -= 1) {
+            if (!candidates[index].matches(pc, insn)) candidates.splice(index, 1);
+        }
+    }, (group, start, end) => {
+        if (distinct && candidates?.length === 1) {
+            let intervals = runs.get(group);
+            if (!intervals) runs.set(group, intervals = []);
+            intervals.push({start, end, bundle: candidates[0]});
+        }
+        candidates = undefined;
+        distinct = false;
+    }, {signal});
+    return (frame, info) => {
+        const intervals = runs.get(info.group);
+        return intervals && sourceIntervalAt(intervals, frame.cycle);
+    };
+}
+
+async function readUserSourceMappings(file, xlen, bundles) {
+    const document = JSON.parse(await file.text());
+    const invalid = () => new Error('用户态映像映射无效');
+    if (document?.version !== 1 || !Array.isArray(document.epochs)) throw invalid();
+    const limit = 1n << BigInt(xlen);
+    const groups = new Map();
+
+    function address(text) {
+        if (typeof text !== 'string' || !/^0x[0-9a-f]+$/i.test(text)) throw invalid();
+        return BigInt(text);
+    }
+
+    for (const epoch of document.epochs) {
+        if (!epoch || !Number.isSafeInteger(epoch.from) || !Number.isSafeInteger(epoch.to) ||
+            epoch.from < 1 || epoch.to <= epoch.from || !Array.isArray(epoch.segments)) throw invalid();
+        const root = epoch.root === null ? null : address(epoch.root);
+        if (root !== null && (xlen !== 64 || root >= (1n << 56n) || root % 4096n)) throw invalid();
+        const group = root === null ? 0 : Number(root >> 12n) + 1;
+        const segments = epoch.segments.map(segment => {
+            if (!segment || typeof segment.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(segment.sha256)) {
+                throw invalid();
+            }
+            const start = address(segment.start);
+            const end = address(segment.end);
+            const link = address(segment.link);
+            if (start >= end || end > limit || link + end - start > limit || (start | end | link) & 3n) {
+                throw invalid();
+            }
+            return {start, end, link, bundle: bundles.get(segment.sha256)};
+        }).sort((a, b) => a.start < b.start ? -1 : Number(a.start > b.start));
+        if (segments.some((part, index) => index && part.start < segments[index - 1].end)) throw invalid();
+        let intervals = groups.get(group);
+        if (!intervals) groups.set(group, intervals = []);
+        intervals.push({start: epoch.from, end: epoch.to, segments});
+    }
+    for (const intervals of groups.values()) {
+        intervals.sort((a, b) => a.start - b.start);
+        if (intervals.some((epoch, index) => index && epoch.start < intervals[index - 1].end)) throw invalid();
+    }
+    return (frame, info) => {
+        const intervals = groups.get(info.group);
+        const epoch = intervals && sourceIntervalAt(intervals, frame.cycle);
+        if (!epoch) return null;
+        return sourceIntervalAt(epoch.segments, BigInt(info.pc));
+    };
 }
 
 const sourceTokens = /(?<comment>\/\/.*|\/\*.*?(?:\*\/|$)|^\s*\* .*)|(?<literal>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:0x[\da-fA-F]+|\d+)\b)|(?<keyword>^\s*#\s*\w+|\b(?:auto|break|case|char|const|continue|default|do|double|else|enum|extern|float|for|goto|if|inline|int|long|register|restrict|return|short|signed|sizeof|static|struct|switch|typedef|union|unsigned|void|volatile|while|_Atomic|_Bool|_Static_assert)\b)/g;
@@ -142,9 +225,13 @@ function createSourceReplay(panel) {
     const rowHeight = parseFloat(getComputedStyle(viewport).getPropertyValue('--source-row-height'));
     const recentFiles = new Map();
     let bundle;
+    let userSources;
+    let matchingUserSources;
+    let shownImage;
     let frame;
     let selectedStage;
     let lastInstruction;
+    let lastMapping;
     let locations;
     let requestedFile;
     let currentFile;
@@ -157,6 +244,13 @@ function createSourceReplay(panel) {
         empty.hidden = false;
         emptyTitle.textContent = title;
         emptyText.textContent = body;
+    }
+
+    function showImage(source) {
+        if (source === shownImage) return;
+        shownImage = source;
+        image.textContent = source?.image ?? '';
+        image.title = source ? 'ELF SHA-256 ' + source.fingerprint : '';
     }
 
     function draw() {
@@ -244,41 +338,48 @@ function createSourceReplay(panel) {
             return;
         }
         message('正在读取源码', file.path);
-        const currentBundle = bundle;
         file.bytes.text().then(text => {
-            if (bundle !== currentBundle || requestedFile !== file) return;
+            if (requestedFile !== file) return;
             const lines = text.split(/\r\n?|\n/);
             if (lines.length > 1 && lines.at(-1) === '') lines.pop();
             recentFiles.set(file, lines);
             if (recentFiles.size > 4) recentFiles.delete(recentFiles.keys().next().value);
             showFile(file, lines);
         }).catch(() => {
-            if (bundle === currentBundle && requestedFile === file) message('源码读取失败', file.path);
+            if (requestedFile === file) message('源码读取失败', file.path);
         });
     }
 
     function show(nextFrame = frame, selected = selectedStage) {
         frame = nextFrame;
         selectedStage = selected;
-        if (panel.hidden || !frame || !bundle) return;
+        if (panel.hidden || !frame || (!bundle && !userSources && !matchingUserSources)) return;
         const stage = stagePicker.value || selected || 'WB';
         const info = frame.stages[stage];
+        const retired = stage !== 'WB' || info?.state === 'retired';
+        const eligible = info && retired && frame.fetchPriv !== null && info.group !== rvtUnknownGroup;
+        const user = frame.fetchPriv === 0;
+        const mapping = user && eligible ? userSources?.(frame, info) : null;
+        const source = user ? mapping?.bundle : bundle;
         const key = [stage, frame.fetchPriv, info?.group, info?.state, info?.pc, info?.insn].join('/');
-        if (key === lastInstruction) return;
+        if (key === lastInstruction && mapping === lastMapping) return;
         lastInstruction = key;
+        lastMapping = mapping;
         instruction.textContent = info ? stage + ' · ' + info.pc + '  ' +
             disassembleRiscv(Number(info.insn), BigInt(info.pc), frame.xlen) : stage;
         instruction.title = instruction.textContent;
-        const retired = stage !== 'WB' || info?.state === 'retired';
-        const eligible = info && retired && frame.fetchPriv !== 0 && frame.fetchPriv !== null &&
-            info.group !== rvtUnknownGroup;
-        const next = eligible ? bundle.lookup(info.pc, info.insn) : null;
+        const next = eligible && source
+            ? mapping?.link === undefined ? source.lookup(info.pc, info.insn)
+                : source.lookupLinked(mapping.link + BigInt(info.pc) - mapping.start, Number(info.insn))
+            : null;
         const reason = next ? '' : !retired ? '本拍无退休指令' : !info ? '本拍该流水段无指令' :
-            frame.fetchPriv === 0 ? '用户态程序的映像待识别' : '本条指令无匹配的源码行';
+            user && !source ? (matchingUserSources ? '正在匹配用户态映像' : '用户态程序的映像待识别') :
+                '本条指令无匹配的源码行';
         const retained = !info && activeLine > 0 && activeLine <= (currentLines?.length ?? 0);
         panel.toggleAttribute('data-retained', retained);
         status.textContent = retained ? reason + ' · 上次定位' : reason;
         if (retained) return;
+        showImage(source);
         if (next !== locations) {
             locations = next;
             inline.hidden = !locations || locations.length < 2;
@@ -286,21 +387,26 @@ function createSourceReplay(panel) {
                 new Option((name || file.path) + ' · ' + line, index)) ?? []));
             showLocation();
         }
-        if (!next && !requestedFile) message(reason, '可以切回汇编查看当前指令。');
+        if (!next) {
+            requestedFile = currentFile = currentLines = null;
+            path.textContent = '源码';
+            path.removeAttribute('title');
+            locationText.textContent = locationText.title = '';
+            message(reason, '可以切回汇编查看当前指令。');
+        }
     }
 
     function setBundle(next) {
         bundle = next;
         if (!next) stagePicker.value = '';
         frame = selectedStage = undefined;
-        lastInstruction = locations = requestedFile = currentFile = currentLines = rendered = null;
+        lastInstruction = lastMapping = locations = requestedFile = currentFile = currentLines = rendered = null;
         activeLine = 0;
         panel.removeAttribute('data-retained');
         recentFiles.clear();
         rows.replaceChildren();
         inline.hidden = true;
-        image.textContent = next?.image ?? '';
-        image.title = next ? 'ELF SHA-256 ' + next.fingerprint : '';
+        showImage(next);
         path.textContent = '源码';
         path.removeAttribute('title');
         locationText.textContent = locationText.title = '';
@@ -315,5 +421,13 @@ function createSourceReplay(panel) {
     viewport.addEventListener('scroll', draw);
     new ResizeObserver(locate).observe(viewport);
     setBundle(null);
-    return {show, setBundle};
+    function setUserSources(resolver, pending = false) {
+        userSources = resolver;
+        matchingUserSources = pending;
+        lastInstruction = lastMapping = null;
+        if (!bundle && !resolver && !pending) setBundle(null);
+        else show();
+    }
+
+    return {show, setBundle, setUserSources};
 }

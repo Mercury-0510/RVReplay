@@ -42,14 +42,14 @@ def read_program(path, xlen, base):
             yield address + skip + 4 * index, word
 
 
-def executable_ranges(data, xlen):
+def executable_ranges(data, xlen, *, allow_shared=False):
     wide = xlen == 64
     header = struct.Struct('<16sHHIQQQIHHHHHH' if wide else '<16sHHIIIIIHHHHHH')
     segment = struct.Struct('<IIQQQQQQ' if wide else '<8I')
     if len(data) < header.size or data[4] != (2 if wide else 1) or data[5] != 1:
         raise ValueError('ELF 头无效，或位宽与轨迹不匹配')
     _, kind, machine, _, _, phoff, _, _, _, phentsize, phnum, *_ = header.unpack_from(data)
-    if kind != 2 or machine != 243:
+    if (kind != 2 and not (allow_shared and kind == 3)) or machine != 243:
         raise ValueError('需要 RISC-V ELF 可执行镜像')
     if phentsize != segment.size or phoff + phentsize * phnum > len(data):
         raise ValueError('ELF 程序头表无效')

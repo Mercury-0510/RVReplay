@@ -10,6 +10,7 @@ function createCpiChart(section, onSeek, privilege) {
     const point = section.querySelector('#cpi-point');
     const hover = section.querySelector('#cpi-hover');
     const navigator = section.querySelector('#cpi-navigator');
+    const privilegeSwitches = section.querySelector('#cpi-privilege-switches');
     const viewport = section.querySelector('#cpi-viewport');
     const startHandle = section.querySelector('#cpi-range-start');
     const panHandle = section.querySelector('#cpi-range-pan');
@@ -17,6 +18,8 @@ function createCpiChart(section, onSeek, privilege) {
     const overviewCursor = section.querySelector('#cpi-overview-cursor');
     const follow = section.querySelector('#cpi-follow');
     const context = canvas.getContext('2d');
+    const switchContext = privilegeSwitches.getContext('2d');
+    const canFadeFill = CSS.supports('color', 'color-mix(in srgb, black 32%, transparent)');
     const plotTitle = canvas.title;
     const tickLabel = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 8});
     const maxOverviewBuckets = 32768;
@@ -36,6 +39,7 @@ function createCpiChart(section, onSeek, privilege) {
     let plot;
     let panDrag;
     let rangeDrag;
+    let wheelZoom;
 
     function retiredInWindow(cycle) {
         return trace.retiredAt(cycle) - trace.retiredAt(cycle - windowSize);
@@ -66,10 +70,9 @@ function createCpiChart(section, onSeek, privilege) {
 
     function moveCursor() {
         const beforeWindow = activeCycle <= windowSize;
-        overviewCursor.hidden = !availableCycles;
+        overviewCursor.hidden = !trace;
         if (!overviewCursor.hidden) {
-            navigator.style.setProperty('--cpi-position',
-                Math.max(0, activeCycle - windowSize - 1) / Math.max(1, availableCycles - 1));
+            navigator.style.setProperty('--cpi-position', (activeCycle - 1) / Math.max(1, trace.cycleCount - 1));
         }
         const visible = plot && (beforeWindow || inView(activeCycle));
         cursor.hidden = !visible;
@@ -112,9 +115,12 @@ function createCpiChart(section, onSeek, privilege) {
         return incoming * outgoing > 0 ? 2 * incoming * outgoing / (incoming + outgoing) : 0;
     }
 
-    function drawSeries(points) {
+    function drawSeries(points, bands) {
         const line = new Path2D();
+        const area = new Path2D();
         const dots = new Path2D();
+        let run;
+        let startX;
         let previousSlope = 0;
         for (let i = 0; i < points.length; i += 1) {
             const current = points[i];
@@ -134,43 +140,109 @@ function createCpiChart(section, onSeek, privilege) {
             const outgoing = next ? (next.value - value) / (next.cycle - cycle) : NaN;
             const slope = tangent(incoming, outgoing);
             if (!previous) {
-                line.moveTo(x, y);
+                run = new Path2D();
+                run.moveTo(x, y);
+                startX = x;
             } else if (previous.value === value) {
-                line.lineTo(x, y);
+                run.lineTo(x, y);
             } else {
                 const third = (x - xAt(previous.cycle)) / 3;
-                line.bezierCurveTo(x - 2 * third, yAt(previous.value + previousSlope * span / 3),
+                run.bezierCurveTo(x - 2 * third, yAt(previous.value + previousSlope * span / 3),
                     x - third, yAt(value - slope * span / 3), x, y);
+            }
+            if (!next) {
+                line.addPath(run);
+                run.lineTo(x, plot.bottom);
+                run.lineTo(startX, plot.bottom);
+                run.closePath();
+                area.addPath(run);
             }
             previousSlope = slope;
         }
-        context.lineWidth = 1.5;
+        const color = drawSeriesFill(area, bands);
+        context.strokeStyle = context.fillStyle = color;
+        context.lineWidth = 1.75;
         context.lineJoin = 'round';
         context.lineCap = 'round';
         context.stroke(line);
         context.fill(dots);
     }
 
-    function seriesColor(style, budget) {
-        const fallback = style.getPropertyValue('--muted');
+    function seriesBands(style, budget) {
+        const fallback = style.getPropertyValue('--muted').trim();
         const colors = Object.fromEntries(Object.entries(privilege).map(([code, name]) =>
-            [code, style.getPropertyValue('--privilege-' + name.toLowerCase())]));
+            [code, style.getPropertyValue('--privilege-' + name.toLowerCase()).trim()]));
         const intervals = Math.min(viewCount, budget) - 1;
-        let color = colors[trace.privilegeAt(viewStart)] ?? fallback;
-        let gradient;
+        const bands = [{offset: 0, color: colors[trace.privilegeAt(viewStart)] || fallback}];
         // Resolve at most one privilege sample per plotted pixel on an overview.
-        // Hard stops halfway between samples preserve the curve shape and mark mode changes.
         for (let i = 1; i <= intervals; i += 1) {
             const cycle = viewStart + Math.round(i * (viewCount - 1) / intervals);
-            const next = colors[trace.privilegeAt(cycle)] ?? fallback;
-            if (color === next) continue;
-            gradient ??= context.createLinearGradient(plot.left, 0, plot.right, 0);
-            const offset = (i - 0.5) / intervals;
-            gradient.addColorStop(offset, color);
-            gradient.addColorStop(offset, next);
-            color = next;
+            const color = colors[trace.privilegeAt(cycle)] || fallback;
+            if (color !== bands.at(-1).color) bands.push({offset: (i - 0.5) / intervals, color});
         }
-        return gradient ?? color;
+        return bands;
+    }
+
+    function drawSeriesFill(area, bands) {
+        const {left, right, top, bottom} = plot;
+        const width = right - left;
+        const height = bottom - top;
+        const stroke = bands.length > 1 ? context.createLinearGradient(left, 0, right, 0) : null;
+        const masks = new Map();
+        const dividers = new Path2D();
+        const stripDividers = new Path2D();
+        let previousWidth = 0;
+        for (const [index, {offset, color}] of bands.entries()) {
+            const end = bands[index + 1]?.offset ?? 1;
+            const x = left + offset * width;
+            const bandWidth = (end - offset) * width;
+            stroke?.addColorStop(offset, color);
+            stroke?.addColorStop(end, color);
+            if (!masks.has(color)) masks.set(color, new Path2D());
+            masks.get(color).rect(x, top, bandWidth, height);
+            // Keep the color changes crisp in narrow bands without covering them with divider ink.
+            if (previousWidth >= 2 && bandWidth >= 2) {
+                const boundary = Math.floor(x) + 0.5;
+                dividers.moveTo(boundary, top);
+                dividers.lineTo(boundary, bottom);
+                stripDividers.moveTo(boundary, bottom + 1);
+                stripDividers.lineTo(boundary, bottom + 4);
+            }
+            previousWidth = bandWidth;
+        }
+
+        context.save();
+        context.clip(area);
+        for (const [color, mask] of masks) {
+            if (canFadeFill) {
+                const fade = context.createLinearGradient(0, top, 0, bottom);
+                fade.addColorStop(0, `color-mix(in srgb, ${color} 32%, transparent)`);
+                fade.addColorStop(1, `color-mix(in srgb, ${color} 13%, transparent)`);
+                context.fillStyle = fade;
+            } else {
+                context.globalAlpha = 0.22;
+                context.fillStyle = color;
+            }
+            context.fill(mask);
+        }
+        context.globalAlpha = 1;
+        context.strokeStyle = '#000';
+        context.lineWidth = 1;
+        context.stroke(dividers);
+        context.restore();
+
+        // A thin band below the baseline keeps privilege visible when the curve hugs the axis.
+        const color = stroke ?? bands[0].color;
+        context.save();
+        context.globalAlpha = 0.46;
+        context.fillStyle = color;
+        context.fillRect(left, bottom + 1, width, 3);
+        context.globalAlpha = 1;
+        context.strokeStyle = '#000';
+        context.lineWidth = 1;
+        context.stroke(stripDividers);
+        context.restore();
+        return color;
     }
 
     function verticalTicks(points) {
@@ -320,7 +392,7 @@ function createCpiChart(section, onSeek, privilege) {
         return points;
     }
 
-    function draw() {
+    function draw(anchor) {
         if (hover) hover.hidden = true;
         const width = canvas.clientWidth;
         const height = canvas.clientHeight;
@@ -349,12 +421,25 @@ function createCpiChart(section, onSeek, privilege) {
             return;
         }
 
-        const points = chartPoints(budget);
-        const ticks = verticalTicks(points);
-        const labels = ticks.map(value => tickLabel.format(value));
+        let points = chartPoints(budget);
+        let ticks = verticalTicks(points);
+        let labels = ticks.map(value => tickLabel.format(value));
         const labelWidth = Math.max(0, ...labels.map(label => context.measureText(label).width));
+        const right = width - 12;
+        const left = Math.min(right - 8, Math.max(32, Math.ceil(labelWidth) + 16));
+        if (anchor) {
+            // Tick labels can resize the plot when zooming into a different CPI range.
+            const fraction = clamp((anchor.x - left) / (right - left), 0, 1);
+            const start = clampViewStart(anchor.cycle - fraction * (viewCount - 1), viewCount);
+            if (start !== viewStart) {
+                viewStart = start;
+                points = chartPoints(budget);
+                ticks = verticalTicks(points);
+                labels = ticks.map(value => tickLabel.format(value));
+            }
+        }
         plot = {
-            left: Math.max(32, Math.ceil(labelWidth) + 16), right: width - 12,
+            left, right,
             top: 12, bottom: height - 24, min: ticks[0] ?? 0, max: ticks.at(-1) ?? 1
         };
         context.fillStyle = muted;
@@ -366,11 +451,11 @@ function createCpiChart(section, onSeek, privilege) {
             const y = yAt(value);
             context.moveTo(plot.left, y);
             context.lineTo(plot.right, y);
-            context.fillText(labels[index], plot.left - 8, y);
+            context.fillText(labels[index], plot.left - 8, y, plot.left - 12);
         }
         context.stroke();
 
-        const labelY = plot.bottom + 5;
+        const labelY = plot.bottom + 7;
         context.textBaseline = 'top';
         const lastCycle = viewStart + viewCount - 1;
         if (viewCount > 1) {
@@ -391,8 +476,7 @@ function createCpiChart(section, onSeek, privilege) {
         context.fillText(tickLabel.format(lastCycle) + ' 拍', xAt(lastCycle), labelY);
 
         if (ticks.length) {
-            context.strokeStyle = context.fillStyle = seriesColor(style, budget);
-            drawSeries(points);
+            drawSeries(points, seriesBands(style, budget));
         } else {
             context.textAlign = 'center';
             context.textBaseline = 'middle';
@@ -428,10 +512,12 @@ function createCpiChart(section, onSeek, privilege) {
 
     function updateNavigator() {
         const enabled = availableCycles > minViewCount();
-        const span = availableCycles ? viewCount / availableCycles : 1;
-        const offset = availableCycles ? (viewStart - windowSize - 1) / availableCycles : 0;
-        viewport.style.setProperty('--cpi-start', offset);
+        const scale = Math.max(1, (trace?.cycleCount ?? 0) - 1);
+        const span = viewCount ? (viewCount - 1) / scale : 0;
+        const center = viewCount ? (viewStart - 1) / scale + span / 2 : 0.5;
+        viewport.style.setProperty('--cpi-center', center);
         viewport.style.setProperty('--cpi-span', span);
+        viewport.hidden = !viewCount;
         navigator.toggleAttribute('data-disabled', !enabled);
         for (const {control, min, max, value} of sliders()) {
             control.disabled = !enabled;
@@ -444,16 +530,75 @@ function createCpiChart(section, onSeek, privilege) {
         }
     }
 
-    function setView(start, count, refresh = false) {
+    function drawPrivilegeSwitches() {
+        if (!switchContext || !trace || !privilegeSwitches.clientWidth) return;
+        const ratio = window.devicePixelRatio || 1;
+        const width = Math.round(privilegeSwitches.clientWidth * ratio);
+        const height = Math.round(privilegeSwitches.clientHeight * ratio);
+        privilegeSwitches.width = width;
+        privilegeSwitches.height = height;
+        const pixels = new Uint8Array(width);
+        const last = Math.max(1, trace.cycleCount - 1);
+        // Each device pixel keeps all destination modes that map to it.
+        trace.forEachPrivilegeChange((cycle, mode) => {
+            pixels[Math.round((cycle - 1) * (width - 1) / last)] |= 1 << mode;
+        });
+        const style = getComputedStyle(privilegeSwitches);
+        const lanes = Object.entries(privilege);
+        const barWidth = Math.max(1, Math.round(ratio));
+        const laneHeight = height / lanes.length;
+        switchContext.globalAlpha = 0.82;
+        for (const [index, [mode, name]] of lanes.entries()) {
+            const top = Math.round(index * laneHeight);
+            const barHeight = Math.max(1, Math.round((index + 1) * laneHeight) - top - barWidth);
+            const mask = 1 << mode;
+            switchContext.fillStyle = style.getPropertyValue('--privilege-' + name.toLowerCase());
+            for (let x = 0; x < width; x += 1) {
+                if (pixels[x] & mask) switchContext.fillRect(x, top, barWidth, barHeight);
+            }
+        }
+    }
+
+    function clampViewStart(start, count) {
         const first = windowSize + 1;
+        return clamp(Math.round(start), first, first + availableCycles - count);
+    }
+
+    function setView(start, count, refresh = false, anchor) {
+        cancelWheelZoom();
         const visible = clamp(count, minViewCount(), availableCycles);
-        const begin = clamp(Math.round(start), first, first + availableCycles - visible);
+        const begin = clampViewStart(start, visible);
         if (!refresh && begin === viewStart && visible === viewCount) return;
         viewStart = begin;
         viewCount = visible;
+        draw(anchor);
         updateNavigator();
         canvas.toggleAttribute('data-zoomed', viewCount < availableCycles);
-        draw();
+    }
+
+    function zoomAt(factor, fraction, cycle = viewStart + fraction * (viewCount - 1)) {
+        if (factor === 1) return;
+        const scaled = Math.round(viewCount * factor);
+        const requested = factor < 1 ? Math.min(viewCount - 1, scaled) : Math.max(viewCount + 1, scaled);
+        const count = clamp(requested, minViewCount(), availableCycles);
+        if (count !== viewCount) {
+            const x = plot.left + fraction * (plot.right - plot.left);
+            setView(cycle - fraction * (count - 1), count, false, {x, cycle});
+        }
+    }
+
+    function zoomFromPlayhead(direction) {
+        if (viewCount < 2 || !plot || !canvas.clientWidth || panDrag || rangeDrag) return false;
+        cancelWheelZoom();
+        const anchor = clamp(activeCycle, windowSize + 1, windowSize + availableCycles);
+        const fraction = inView(anchor) ? (anchor - viewStart) / (viewCount - 1) : 0.5;
+        zoomAt(1.25 ** -direction, fraction, anchor);
+        return true;
+    }
+
+    function cancelWheelZoom() {
+        if (wheelZoom) cancelAnimationFrame(wheelZoom.frame);
+        wheelZoom = undefined;
     }
 
     function moveSlider(slider, value, start, count) {
@@ -489,6 +634,7 @@ function createCpiChart(section, onSeek, privilege) {
         stopRangeDrag();
 
         const full = resetViewport || viewCount === availableCycles;
+        const sourceChanged = source !== trace;
         trace = source;
         windowSize = size;
         availableCycles = Math.max(0, source.cycleCount - size);
@@ -496,6 +642,7 @@ function createCpiChart(section, onSeek, privilege) {
         bucketWidth = summary.width;
         sampleStride = summary.stride;
         setView(full ? windowSize + 1 : viewStart, full ? availableCycles : viewCount, true);
+        if (sourceChanged) drawPrivilegeSwitches();
         followPlayhead();
         showCycle(activeCycle);
         return true;
@@ -521,6 +668,7 @@ function createCpiChart(section, onSeek, privilege) {
     }
 
     function clear() {
+        cancelWheelZoom();
         building = undefined;
         trace = undefined;
         buckets = [];
@@ -542,6 +690,7 @@ function createCpiChart(section, onSeek, privilege) {
         canvas.removeAttribute('data-zoomed');
         if (hover) hover.hidden = true;
         context?.clearRect(0, 0, canvas.width, canvas.height);
+        switchContext?.clearRect(0, 0, privilegeSwitches.width, privilegeSwitches.height);
         moveCursor();
     }
 
@@ -561,14 +710,12 @@ function createCpiChart(section, onSeek, privilege) {
     follow.addEventListener('change', followPlayhead);
     navigator.addEventListener('pointerdown', event => {
         if (!event.isPrimary || event.button !== 0 || availableCycles <= minViewCount()) return;
-        const {left, width} = navigator.getBoundingClientRect();
-        // Leave room for both grips even when the visible range is only a few cycles.
-        const gripWidth = parseFloat(getComputedStyle(navigator).getPropertyValue('--cpi-thumb-min')) || 38;
-        const cyclesPerPixel = availableCycles / Math.max(1, width - gripWidth);
+        const {left} = navigator.getBoundingClientRect();
+        const cyclesPerPixel = (trace.cycleCount - 1) / Math.max(1, navigator.clientWidth);
         const control = event.target.closest('button');
         if (!control && !event.target.closest('#cpi-viewport')) {
-            const center = windowSize + 1 + (event.clientX - left - gripWidth / 2) * cyclesPerPixel;
-            setView(center - viewCount / 2, viewCount);
+            const center = 1 + (event.clientX - left - navigator.clientLeft) * cyclesPerPixel;
+            setView(center - (viewCount - 1) / 2, viewCount);
         }
         const slider = sliders().find(item => item.control === (control ?? panHandle));
         const scale = event.shiftKey ? Math.min(cyclesPerPixel, Math.max(0.25, viewCount / 100)) : cyclesPerPixel;
@@ -600,8 +747,30 @@ function createCpiChart(section, onSeek, privilege) {
         event.stopPropagation();
         moveSlider(slider, target, viewStart, viewCount);
     });
+    canvas.addEventListener('wheel', event => {
+        if (viewCount < 2 || panDrag || rangeDrag || event.ctrlKey || event.metaKey || event.altKey) return;
+        const fraction = plotFraction(event);
+        const mode = event.deltaMode;
+        const delta = event.deltaY || (event.shiftKey ? event.deltaX : 0);
+        if (fraction === null || !delta) return;
+        event.preventDefault();
+        const unit = mode === WheelEvent.DOM_DELTA_LINE ? 16 :
+            mode === WheelEvent.DOM_DELTA_PAGE ? canvas.clientHeight : 1;
+        const step = clamp(delta * unit, -240, 240) / (event.shiftKey ? 1200 : 420);
+        // Trackpads can deliver multiple wheel events within one frame.
+        if (!wheelZoom) {
+            wheelZoom = {step: 0, fraction, frame: requestAnimationFrame(() => {
+                const pending = wheelZoom;
+                wheelZoom = undefined;
+                zoomAt(2 ** pending.step, pending.fraction);
+            })};
+        }
+        wheelZoom.step += step;
+        wheelZoom.fraction = fraction;
+    }, {passive: false});
     canvas.addEventListener('pointerdown', event => {
         if (!event.isPrimary || event.button !== 0 || plotFraction(event) === null) return;
+        cancelWheelZoom();
         if (hover) hover.hidden = true;
         canvas.setPointerCapture(event.pointerId);
         panDrag = {
@@ -643,7 +812,8 @@ function createCpiChart(section, onSeek, privilege) {
         if (hover) hover.hidden = true;
     });
 
-    new ResizeObserver(draw).observe(canvas);
+    new ResizeObserver(() => draw()).observe(canvas);
+    new ResizeObserver(drawPrivilegeSwitches).observe(privilegeSwitches);
 
     return {
         async load(source, {signal, cycle = 1} = {}) {
@@ -657,6 +827,7 @@ function createCpiChart(section, onSeek, privilege) {
             return ready;
         },
         clear,
-        showCycle
+        showCycle,
+        zoomFromPlayhead
     };
 }

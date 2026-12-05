@@ -115,15 +115,22 @@ test('RVT replay groups by effective page-table root across privilege and block 
     }
 });
 
-test('RVT indexes sparse privilege changes and constant blocks before frame lookup', async () => {
+test('RVT reports privilege changes in sparse and packed blocks and at block boundaries', async () => {
     const first = encodeBlock(Array.from({length: 64}, (_, index) =>
         row(index < 20 ? supervisor : index < 52 ? 0 : 3 << 12, 0n, [])));
     const second = encodeBlock([row(0, 0n, []), row(0, 0n, [])]);
-    const trace = await openTrace(first, second);
+    const packed = encodeBlock(Array.from({length: 16}, (_, index) => row(index % 2 ? 0 : supervisor, 0n, [])));
+    const trace = await openTrace(first, second, packed);
     try {
         await trace.done;
         const samples = [1, 20, 21, 52, 53, 64, 65, 66];
         assert.deepEqual(samples.map(cycle => trace.privilegeAt(cycle)), [1, 1, 0, 0, 3, 3, 0, 0]);
+        const changes = [];
+        trace.forEachPrivilegeChange((cycle, mode) => changes.push([cycle, mode]));
+        assert.deepEqual(changes, [
+            [21, 0], [53, 3], [65, 0],
+            ...Array.from({length: 16}, (_, index) => [67 + index, 1 - index % 2])
+        ]);
     } finally {
         await trace.close();
     }
@@ -154,4 +161,79 @@ test('source bundles check instruction words and translate explicit runtime alia
     assert.equal(bundle.lookup('0x3ffffff004', '0x00100513'), null);
     assert.equal(bundle.lookup('0x3ffffff008', '0x00008067'), null);
     await assert.rejects(readSourceBundle(blob, 32), /位宽/);
+});
+
+async function userBundle(image, fingerprint, words) {
+    const code = Buffer.alloc(words.length * 4);
+    words.forEach((word, index) => code.writeUInt32LE(word, index * 4));
+    const manifest = Buffer.from(JSON.stringify({
+        image, xlen: 64, sha256: fingerprint.repeat(64),
+        segments: [['0x0', 0, code.length]],
+        files: [[image + '.c', null, 0]],
+        ranges: [['0x0', '0x' + code.length.toString(16), [[0, 1, 'main']]]],
+        aliases: []
+    }));
+    const header = Buffer.alloc(8);
+    header.write('RVS1');
+    header.writeUInt32LE(manifest.length, 4);
+    return readSourceBundle(new Blob([header, manifest, code]), 64);
+}
+
+test('user source inference skips shared code and rechecks a reused page-table root', async () => {
+    const root = sv39 | 0x120n;
+    const group = 0x121;
+    const shared = 0x00000013;
+    const wordA = 0x00100513;
+    const wordB = 0x00200513;
+    const [a, b] = await Promise.all([
+        userBundle('a', 'a', [shared, wordA]), userBundle('b', 'b', [shared, wordB])
+    ]);
+    const trace = await openTrace(encodeBlock([
+        row(supervisor, root, []),
+        row(0, root, [[ifState, [1, 0, shared]]])
+    ]), encodeBlock([
+        row(0, root, [[ifState, [1, 4, wordA]]]),
+        row(supervisor, root, [[ifState, [1, 4, wordB]]]),
+        row(0, root, [[ifState, [1, 0, shared]]]),
+        row(supervisor, root, []),
+        row(0, root, [[ifState, [1, 0, shared]]]),
+        row(0, root, [[ifState, [1, 4, wordB]]])
+    ]));
+    try {
+        const resolve = await matchUserSourceBundles(trace, [a, b]);
+        assert.equal(resolve({cycle: 2}, {group}).bundle, a);
+        assert.equal(resolve({cycle: 3}, {group}).bundle, a);
+        assert.equal(resolve({cycle: 4}, {group}), null);
+        assert.equal(resolve({cycle: 5}, {group}), null);
+        assert.equal(resolve({cycle: 8}, {group}).bundle, b);
+    } finally {
+        await trace.close();
+    }
+});
+
+test('explicit user source epochs select relocated modules and validate instruction words', async () => {
+    const wordA = 0x00100513;
+    const wordB = 0x00200513;
+    const [a, b] = await Promise.all([
+        userBundle('a', 'a', [wordA]), userBundle('b', 'b', [wordB])
+    ]);
+    const bundles = new Map([[a.fingerprint, a], [b.fingerprint, b]]);
+    const segment = (start, end, bundle) => ({start, end, link: '0x0', sha256: bundle.fingerprint});
+    const first = {root: '0x120000', from: 2, to: 4, segments: [
+        segment('0x10004', '0x10008', b), segment('0x10000', '0x10004', a)
+    ]};
+    const second = {root: first.root, from: 4, to: 6, segments: [segment('0x10000', '0x10004', b)]};
+    const file = epochs => new Blob([JSON.stringify({version: 1, epochs})]);
+    const resolve = await readUserSourceMappings(file([second, first]), 64, bundles);
+    const group = 0x121;
+    assert.equal(resolve({cycle: 1}, {group, pc: '0x10000'}), null);
+    assert.equal(resolve({cycle: 2}, {group, pc: '0x10000'}).bundle, a);
+    assert.equal(resolve({cycle: 2}, {group, pc: '0x10004'}).bundle, b);
+    assert.equal(resolve({cycle: 4}, {group, pc: '0x10004'}), null);
+    const pc = '0x10000';
+    const mapping = resolve({cycle: 4}, {group, pc});
+    const linked = mapping.link + BigInt(pc) - mapping.start;
+    assert.equal(mapping.bundle.lookupLinked(linked, wordB)[0].file.path, 'b.c');
+    assert.equal(mapping.bundle.lookupLinked(linked, wordA), null);
+    await assert.rejects(readUserSourceMappings(file([first, {...second, from: 3}]), 64, bundles), /映射无效/);
 });

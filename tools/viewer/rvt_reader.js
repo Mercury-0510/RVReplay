@@ -336,6 +336,10 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
                 block.privileges = packed;
             }
         }
+        if ((flags[0] & 3) === 0 || block.firstPrivilege === 0 ||
+            (privilegeChanges && privilegeRows.subarray(0, privilegeChanges).some(value => (value & 3) === 0))) {
+            block.hasUser = true;
+        }
         if (predicts) {
             block.branchesBefore = indexState.branches;
             block.missesBefore = indexState.misses;
@@ -538,6 +542,30 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         if (modes instanceof Uint8Array) return (modes[row >>> 2] >> ((row & 3) * 2)) & 3;
         const next = rvtLowerBound(modes, (row + 1) << 2);
         return next ? modes[next - 1] & 3 : block.firstPrivilege;
+    }
+
+    function forEachPrivilegeChange(visit) {
+        let previous;
+        for (const block of blocks) {
+            if (block.start > cycleCount) break;
+            if (previous !== undefined && previous !== block.firstPrivilege) {
+                visit(block.start, block.firstPrivilege);
+            }
+            previous = block.firstPrivilege;
+            const modes = block.privileges;
+            if (modes instanceof Uint16Array) {
+                for (const change of modes) {
+                    previous = change & 3;
+                    visit(block.start + (change >>> 2), previous);
+                }
+            } else if (modes) {
+                for (let row = 1; row < block.count; row += 1) {
+                    const mode = (modes[row >>> 2] >> ((row & 3) * 2)) & 3;
+                    if (mode !== previous) visit(block.start + row, mode);
+                    previous = mode;
+                }
+            }
+        }
     }
 
     function retiredInBlock(block, row) {
@@ -826,6 +854,70 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         return keepRecent(frameCache, cycle, frame, 4);
     }
 
+    // Only used for source matching. Reuse the page store and skip blocks
+    // without user execution without reading their compressed pages.
+    async function scanUserRuns(observe, finish, {signal: requestSignal} = {}) {
+        await done;
+        const scratch = Array.from({length: 6}, () => new Uint32Array(blockSize * 2));
+        let pageId;
+        let page;
+        let group;
+        let start;
+        let lastYield = performance.now();
+
+        function change(next, cycle) {
+            if (next === group) return;
+            if (group !== undefined) finish(group, start, cycle);
+            group = next;
+            start = cycle;
+        }
+
+        for (const block of blocks) {
+            requestSignal?.throwIfAborted();
+            lifetime.signal.throwIfAborted();
+            if (!block.hasUser) {
+                change(undefined, block.start);
+                continue;
+            }
+            if (pageId !== block.pageId) {
+                pageId = block.pageId;
+                page = pageCache.get(pageId) ?? await store.read(pageId);
+                requestSignal?.throwIfAborted();
+                lifetime.signal.throwIfAborted();
+            }
+            const {count, pageOffset: base} = block;
+            const column = (field, slot) => decodeColumn(page, base, block, field, scratch[slot]);
+            const flags = column(2, 0);
+            const satp = xlen === 64 && modeAt(page, base, satpField) ? column(satpField, 1) : null;
+            const state = column(stageStart, 2);
+            const pcs = column(stageStart + 1, 3);
+            const insns = column(stageStart + 2, 4);
+            const causes = modeAt(page, base, stageStart + 3) ? column(stageStart + 3, 5) : null;
+            let low = block.satpBeforeLow;
+            let high = block.satpBeforeHigh;
+            for (let row = 0; row < count; row += 1) {
+                if ((flags[row] & 3) === 0) {
+                    const space = rvtAddressSpace(0, low, high);
+                    change(space === rvtUnknownGroup ? undefined : space, block.start + row);
+                    if (group !== undefined && state[row] === 1 && !causes?.[row] &&
+                        ((flags[row] >> privilegeShift) & 3) === 0 &&
+                        (!satp || (satp[row] === low && satp[row + count] === high))) {
+                        observe(wide(pcs[row], pcs[row + count]), insns[row]);
+                    }
+                } else if (group !== undefined) {
+                    change(undefined, block.start + row);
+                }
+                low = satp ? satp[row] : 0;
+                high = satp ? satp[row + count] : 0;
+            }
+            if (performance.now() - lastYield >= 16) {
+                await new Promise(resolve => setTimeout(resolve, 0));
+                lastYield = performance.now();
+            }
+        }
+        change(undefined, cycleCount + 1);
+    }
+
     const done = index().catch(async error => {
         failBeforeOpen(error);
         await reader.cancel().catch(() => {});
@@ -842,7 +934,8 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     return {
         get cycleCount() { return cycleCount; },
         get instructionCount() { return instructionCount; },
-        xlen, firstPc, branchPrediction, retiredAt, privilegeAt, branchStatsAt, branchStateAt, branchTableAt,
-        isPrepared, prepare, frameAt, registersAt, instructionGroups, done, close
+        xlen, firstPc, branchPrediction, retiredAt, privilegeAt, forEachPrivilegeChange,
+        branchStatsAt, branchStateAt, branchTableAt,
+        isPrepared, prepare, frameAt, registersAt, instructionGroups, scanUserRuns, done, close
     };
 }

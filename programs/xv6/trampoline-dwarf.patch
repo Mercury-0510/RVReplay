@@ -1,0 +1,19 @@
+diff --git a/kernel/trampoline.S b/kernel/trampoline.S
+--- a/kernel/trampoline.S
++++ b/kernel/trampoline.S
+@@ -13,7 +13,7 @@
+ #include "riscv.h"
+ #include "memlayout.h"
+ 
+-.section trampsec
++.section trampsec,"ax",@progbits
+ .globl trampoline
+ .globl usertrap
+ trampoline:
+@@ -149,3 +149,6 @@ userret:
+         # return to user mode and user pc.
+         # usertrapret() set up sstatus and sepc.
+         sret
++
++        # Preserve the zero padding of the trampoline page.
++        .balign 16, 0

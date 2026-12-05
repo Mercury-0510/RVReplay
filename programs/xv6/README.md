@@ -8,4 +8,6 @@
 | `kernel/virtio.h`、`kernel/virtio_disk.c` | 增加 VirtIO MMIO 特性选择寄存器，在初始化磁盘时协商 `VIRTIO_F_VERSION_1`（特性位 32）。 |
 | `kernel/kalloc.c` | 冷启动时，`freerange()` 只登记空闲页，省去整页的 `0x01` 调试填充。运行期的 `kfree()` 仍会执行这项填充。 |
 
+[`trampoline-dwarf.patch`](trampoline-dwarf.patch) 将 `trampsec` 标记为可执行段，使汇编器为 `kernel/trampoline.S` 生成 DWARF 行号。补丁保留该页末尾的零填充，更新后的内核可加载段与原预置内核逐字节一致。
+
 [`prebuilt/kernel.elf`](prebuilt/kernel.elf) 由应用补丁后的源码构建，配套的 [`fs.img`](prebuilt/fs.img) 可供启动时复制使用。运行命令见 [启动 xv6](../../README.md#启动-xv6-不带轨迹)。
