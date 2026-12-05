@@ -328,6 +328,28 @@ input { accent-color: var(--accent); }
 .branch-panel { grid-area: predictor; min-width: 0; min-height: 0; overflow: auto; }
 .section-head { min-height: 25px; margin-bottom: 3px; }
 .section-head .muted { font-size: 12px; overflow-wrap: anywhere; }
+.listing-switch {
+    display: flex;
+    padding: 2px;
+    gap: 2px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--panel);
+}
+.listing-switch button {
+    border-color: transparent;
+    border-radius: 4px;
+    padding: 2px 9px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+}
+.listing-switch button[aria-pressed="true"] {
+    border-color: var(--border);
+    background: var(--background);
+    color: var(--accent);
+}
 #program-group { max-width: 100%; padding: 2px 4px; font-size: 12px; }
 .follow { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
 .follow input { margin: 0; }
@@ -373,6 +395,97 @@ input { accent-color: var(--accent); }
 }
 .state { color: var(--state-color); }
 .program-empty { padding: 8px; color: var(--muted); }
+.source-panel {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--background);
+}
+.source-header, .source-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 8px 10px;
+    background: var(--panel);
+}
+.source-header { border-bottom: 1px solid var(--border); }
+.source-document { display: grid; flex: 1 1 160px; gap: 3px; min-width: 0; }
+.source-breadcrumb {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12px;
+}
+.source-breadcrumb span { flex: none; max-width: 35%; color: var(--muted); }
+.source-breadcrumb span:empty, .source-location:empty, .source-footer:has(:empty + :empty) { display: none; }
+.source-breadcrumb strong, .source-breadcrumb span, .source-location, .source-footer code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.source-breadcrumb span::after { content: " /"; color: var(--line); }
+.source-location, .source-footer { color: var(--muted); font-size: 11px; }
+.source-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.source-actions select { max-width: min(28ch, 100%); padding: 2px 4px; font-size: 12px; }
+.source-scroll {
+    --source-row-height: 22px;
+    min-height: 0;
+    overflow: auto;
+    scrollbar-gutter: stable;
+    tab-size: 4;
+}
+.source-scroll:focus-visible { outline-offset: -2px; }
+.source-space { position: relative; min-width: 100%; }
+#source-rows { position: absolute; inset-inline: 0; }
+.source-line {
+    display: flex;
+    align-items: center;
+    width: max-content;
+    min-width: 100%;
+    height: var(--source-row-height);
+    font: 12px/1.4 var(--mono);
+}
+.source-line-number {
+    position: sticky;
+    left: 0;
+    flex: 0 0 6ch;
+    padding-inline: 0 1ch;
+    text-align: right;
+    line-height: var(--source-row-height);
+    color: var(--muted);
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    user-select: none;
+}
+.source-line code { padding-inline: 12px; white-space: pre; }
+.source-line[aria-current] { background: var(--highlight); }
+.source-line[aria-current] .source-line-number {
+    background: var(--selection);
+    color: var(--accent);
+    box-shadow: inset 3px 0 var(--accent);
+    font-weight: 700;
+}
+.source-panel[data-retained] .source-line[aria-current] { background: var(--panel); }
+.source-panel[data-retained] .source-line[aria-current] .source-line-number {
+    background: var(--border);
+    color: var(--muted);
+    box-shadow: inset 3px 0 var(--line);
+}
+.source-token-comment { color: #56616e; font-style: italic; }
+.source-token-keyword { color: #5135a2; }
+.source-token-literal { color: #9b4100; }
+.source-empty { display: grid; place-items: center; padding: 20px; text-align: center; }
+.source-empty strong { font-size: 13px; }
+.source-empty p { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.source-footer { border-top: 1px solid var(--border); }
+.source-footer code { flex: 1 1 160px; min-width: 0; color: var(--text); }
 .pipeline-head { flex-wrap: nowrap; }
 .pipeline-head h2 { white-space: nowrap; }
 .readout { min-width: 0; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

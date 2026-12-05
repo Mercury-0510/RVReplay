@@ -7,7 +7,7 @@ const {test} = require('node:test');
 const {runInThisContext} = require('node:vm');
 const {gzipSync} = require('node:zlib');
 
-for (const script of ['rvt_page_store.js', 'rvt_reader.js']) {
+for (const script of ['rvt_page_store.js', 'rvt_reader.js', 'source_replay.js']) {
     const filename = join(__dirname, '../tools/viewer', script);
     runInThisContext(readFileSync(filename, 'utf8'), {filename});
 }
@@ -127,4 +127,31 @@ test('RVT indexes sparse privilege changes and constant blocks before frame look
     } finally {
         await trace.close();
     }
+});
+
+test('source bundles check instruction words and translate explicit runtime aliases', async () => {
+    const source = Buffer.from('int read(void) { return 1; }\n');
+    const code = Buffer.alloc(8);
+    code.writeUInt32LE(0x00100513, 0);
+    code.writeUInt32LE(0x00008067, 4);
+    const manifest = Buffer.from(JSON.stringify({
+        image: 'example.elf', xlen: 64, sha256: '0'.repeat(64),
+        segments: [['0x80000000', 0, code.length]],
+        files: [['example.c', code.length, source.length]],
+        ranges: [['0x80000000', '0x80000008', [[0, 1, 'read'], [0, 1, 'caller']]]],
+        aliases: [['0x3ffffff000', '0x3ffffff008', '0x80000000']]
+    }));
+    const header = Buffer.alloc(8);
+    header.write('RVS1');
+    header.writeUInt32LE(manifest.length, 4);
+    const blob = new Blob([header, manifest, code, source]);
+    const bundle = await readSourceBundle(blob, 64);
+    const location = bundle.lookup('0x80000000', '0x00100513');
+    assert.deepEqual(location.map(({file, line, name}) => [file.path, line, name]),
+        [['example.c', 1, 'read'], ['example.c', 1, 'caller']]);
+    assert.equal(await location[0].file.bytes.text(), source.toString());
+    assert.equal(bundle.lookup('0x3ffffff004', '0x00008067'), location);
+    assert.equal(bundle.lookup('0x3ffffff004', '0x00100513'), null);
+    assert.equal(bundle.lookup('0x3ffffff008', '0x00008067'), null);
+    await assert.rejects(readSourceBundle(blob, 32), /位宽/);
 });

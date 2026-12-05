@@ -5,6 +5,8 @@ const byId = (id) => document.getElementById(id);
 const traceInput = byId('trace-file');
 const imageInput = byId('image-file');
 const imageButton = byId('open-image');
+const sourceInput = byId('source-file');
+const sourceButton = byId('open-source');
 const importStatus = byId('import-status');
 const pipeline = byId('pipeline');
 const registers = byId('registers');
@@ -37,11 +39,16 @@ const programSource = byId('program-source');
 const programGroup = byId('program-group');
 const programImageOption = programGroup.querySelector('[value="image"]');
 const follow = byId('follow');
+const listingSwitch = byId('listing-switch');
+const assemblyTools = byId('assembly-tools');
+const sourcePanel = byId('source-panel');
+const sourceReplay = createSourceReplay(sourcePanel);
 const workspace = byId('workspace');
 const workspaceTabs = byId('workspace-tabs');
 const viewTabs = Array.from(workspaceTabs.querySelectorAll('[role="tab"]'));
 const branchTab = viewTabs.find(tab => tab.dataset.view === 'predictor');
 const shortViewport = matchMedia('(max-height: 520px)');
+const tabsViewport = matchMedia('(max-width: 1040px), (max-height: 620px)');
 const branchPanel = byId('branch-prediction');
 const branchTableDialog = byId('branch-table-dialog');
 const branchTableBody = byId('branch-table');
@@ -335,7 +342,7 @@ function ProgramRow({index, address, instruction, group, occupied, selected, cou
 }
 
 function renderProgram() {
-    if (!programView) return;
+    if (!programView || programScroll.hidden) return;
     const {group, lines} = programView;
     if (!lines.length) {
         programRows.style.top = '0';
@@ -848,13 +855,27 @@ function updatePlaybackControls() {
     position.textContent = '/ ' + count + (traceComplete ? '' : '…');
 }
 
+function showListing(frame, locate = follow.checked) {
+    if (sourcePanel.hidden) updateProgram(frame, locate);
+    else if (!tabsViewport.matches || workspace.dataset.view === 'listing') sourceReplay.show(frame, selected);
+}
+
+function selectListingMode(mode) {
+    const source = mode === 'source';
+    sourcePanel.hidden = !source;
+    programScroll.hidden = programSource.hidden = assemblyTools.hidden = source;
+    for (const button of listingSwitch.querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', button.dataset.mode === mode);
+    }
+}
+
 function showCycle(locate = follow.checked) {
     const {frame, values} = snapshot;
     const control = frame.control;
     cycleControl.value = cycle;
     updatePlaybackControls();
     cpiChart.showCycle(cycle);
-    updateProgram(frame, locate);
+    showListing(frame, locate);
     const summary = [
         'PC ' + frame.pc,
         privilege[frame.priv] ?? frame.priv,
@@ -1001,7 +1022,7 @@ function selectWorkspaceView(view) {
         tab.setAttribute('aria-selected', active);
         tab.tabIndex = active ? 0 : -1;
     }
-    if (view === 'listing') updateProgram(snapshot.frame, follow.checked);
+    if (view === 'listing') showListing(snapshot.frame);
 }
 
 workspaceTabs.addEventListener('click', event => {
@@ -1030,6 +1051,15 @@ shortViewport.addEventListener('change', event => {
 
 programScroll.addEventListener('scroll', renderProgram);
 window.addEventListener('resize', renderProgram);
+tabsViewport.addEventListener('change', () => {
+    if (snapshot && !sourcePanel.hidden) showListing(snapshot.frame);
+});
+listingSwitch.addEventListener('click', event => {
+    const button = event.target.closest('[data-mode]');
+    if (!button || !snapshot) return;
+    selectListingMode(button.dataset.mode);
+    showListing(snapshot.frame);
+});
 follow.addEventListener('change', () => updateProgram(snapshot.frame, follow.checked));
 programGroup.addEventListener('change', () => updateProgram(snapshot.frame, follow.checked));
 numberControl.addEventListener('change', () => showCycle(false));
@@ -1148,6 +1178,8 @@ function loadTrace(loaded, name) {
     programGroupOptions.clear();
     programGroup.value = 'follow';
     programImageOption.hidden = true;
+    sourceReplay.setBundle(null);
+    selectListingMode('assembly');
     selected = null;
     stageDetails.close();
     branchTableDialog.close();
@@ -1165,7 +1197,7 @@ function progressTrace(source) {
     if (trace !== source) return;
     updatePlaybackControls();
     updateTraceStatus();
-    updateProgram(snapshot.frame, follow.checked, true);
+    if (sourcePanel.hidden) updateProgram(snapshot.frame, follow.checked, true);
     schedulePlayback();
 }
 
@@ -1200,7 +1232,7 @@ async function importFile(input) {
     const controller = new AbortController();
     importController = controller;
     pause();
-    if (isTrace) imageButton.disabled = true;
+    if (isTrace) imageButton.disabled = sourceButton.disabled = true;
     importStatus.dataset.error = 'false';
     importStatus.textContent = '正在读取 ' + file.name;
     let opened;
@@ -1220,8 +1252,15 @@ async function importFile(input) {
             });
             if (controller.signal.aborted) return;
             loadTrace(opened, file.name);
-            imageInput.value = '';
+            imageInput.value = sourceInput.value = '';
             void finishTrace(opened);
+        } else if (input === sourceInput) {
+            const bundle = await readSourceBundle(file, xlen);
+            if (controller.signal.aborted) return;
+            sourceReplay.setBundle(bundle);
+            sourceInput.value = '';
+            selectListingMode('source');
+            selectWorkspaceView('listing');
         } else {
             const content = await file.arrayBuffer();
             if (controller.signal.aborted) return;
@@ -1236,7 +1275,7 @@ async function importFile(input) {
     } finally {
         if (opened && opened !== trace) void opened.close();
         if (importController === controller) {
-            imageButton.disabled = !trace;
+            imageButton.disabled = sourceButton.disabled = !trace;
             importController = null;
             updateTraceStatus();
         }
@@ -1245,8 +1284,10 @@ async function importFile(input) {
 
 byId('open-trace').addEventListener('click', () => traceInput.click());
 imageButton.addEventListener('click', () => imageInput.click());
+sourceButton.addEventListener('click', () => sourceInput.click());
 traceInput.addEventListener('change', () => importFile(traceInput));
 imageInput.addEventListener('change', () => importFile(imageInput));
+sourceInput.addEventListener('change', () => importFile(sourceInput));
 window.addEventListener('pagehide', event => {
     if (event.persisted) return;
     pause();

@@ -38,7 +38,43 @@ RVT2 保存采集时选用的分支预测策略，`simulator` 默认使用 `2bit
 
 RVT1 和 RVT2 都使用一条连续的 gzip 流。回放页从文件开头顺序解压，首批周期就绪后即可播放，时间轴会随读取进度扩展。已读的数据分段压缩缓存，跳转时按需解压对应段。页面优先使用浏览器的本地 IndexedDB 缓存，浏览器限制存储时使用压缩内存缓存。完整 CPI 概览在轨迹读完后生成。
 
-运行 `node --test tests/test_rvt_viewer.cjs` 可检查 RVT2 的同址指令分组和跨块页表切换。
+运行 `node --test tests/test_rvt_viewer.cjs` 可检查同址指令分组、跨块页表切换、源码别名和机器码核对。
+
+## 源码回放
+
+带 DWARF 的 ELF 可以和同次构建的源码生成本地 `.rvs` 包。项目示例的源码检出和源码包都存放在 `out/sources/`。`source_map.py` 使用 GNU `addr2line` 一次提取地址区间，浏览器按需读取包内的源文件。 [xv6 从构建到回放的步骤](../README.md#xv6-运行与源码回放)
+
+在回放页导入 RVT，再点「导入源码包」。源码视图默认跟随 WB 当拍退休的指令，可以点选流水段、用下拉框固定流水段，或在多个内联位置间切换。所选流水段空闲时，上次高亮会淡化并标记为「上次定位」。回放器会核对轨迹机器码和包内 ELF 的对应指令。首版支持单个内核或裸机 ELF。用户态指令显示汇编。
+
+`--alias RUNTIME:ELF_PC:SIZE` 可显式配置虚拟地址别名。`--source-prefix` 可移除 DWARF 中的构建目录前缀。只导入地址和行号时可以省略 `--source-root`。需要指定交叉工具链时用 `--addr2line`。
+
+### 回放自己的程序
+
+在原有交叉编译选项中加入 `-g`，保留 ELF 的调试信息。ELF 位宽应与模拟器构建一致。以下两条命令使用同一个 ELF，`--source-root` 指向这次构建使用的源码目录。按 ELF 链接地址运行的程序可省略 `--alias`。
+
+```bash
+elf=out/my-program.elf
+sources=out/sources/my-program
+mkdir -p out/sources out/traces
+python3 tools/source_map.py "$elf" --source-root "$sources" -o out/sources/my-program.rvs
+./build/simulator "$elf" --max-cycles 10000 --trace out/traces/my-program.rvt
+```
+
+录制达到周期上限时会报告 `status=timeout`，轨迹仍可导入。先导入 `.rvt`，然后导入 `.rvs`。生成源码包时报告的文件计数可以用来检查是否找到了源码正文。
+
+### Donut 裸机示例
+
+仓库提供的预编译 `donut.elf` 已包含 DWARF 行号。将配套的 RV64 裸机移植源码放在 `out/sources/donut/`，即可直接生成源码包和轨迹。
+
+```bash
+mkdir -p out/sources out/traces
+python3 tools/source_map.py programs/testcode/prebuilt/rv64/donut.elf \
+  --source-root out/sources/donut -o out/sources/donut.rvs
+./build/simulator programs/testcode/prebuilt/rv64/donut.elf \
+  --stop-pc donut_main --trace out/traces/donut.rvt
+```
+
+导入 `donut.rvt` 和 `donut.rvs`，跳到第 `158` 拍，默认 WB 视图会高亮 `donut-rv64.c` 第 `15` 行。运行更长的轨迹时可以把停止符号换成周期上限。
 
 ## 命令行反汇编
 
@@ -97,4 +133,4 @@ CTest 中的 `tools` 组检查解析器、负向比较和这些预编译程序�
 
 ## xv6 构建补丁
 
-预编译内核和磁盘镜像的运行方式见 [README](../README.md#启动-xv6)。补丁的固定版本和改动见 [xv6 补丁说明](../programs/xv6/README.md)。
+预编译内核和磁盘镜像的运行方式见 [README](../README.md#启动-xv6-不带轨迹)。补丁的固定版本和改动见 [xv6 补丁说明](../programs/xv6/README.md)。
