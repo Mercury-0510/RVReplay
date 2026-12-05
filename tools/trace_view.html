@@ -12,11 +12,12 @@
         <div class="group">
             <h1>RVReplay</h1>
             <span class="architecture mono" id="arch"></span>
-            <p id="import-status" class="muted" role="status">选择模拟器生成的轨迹开始回放。</p>
+            <p id="import-status" class="muted" role="status"></p>
         </div>
         <div class="imports" role="group" aria-label="导入文件">
-            <button id="open-example" class="import-action" type="button" hidden>加载 Donut 示例（约 21 MB）</button>
             <button id="open-trace" class="import-action" type="button">导入轨迹</button>
+            <button id="open-example" class="import-action" type="button"
+                data-example-root="https://mercury-0510.github.io/riscv-sim/examples/donut/">加载 Donut 示例（约 21 MB）</button>
             <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
             <button id="open-source" class="import-action" type="button" disabled>导入源码包</button>
             <input id="trace-file" type="file" accept=".rvt" hidden>
@@ -245,6 +246,6 @@
 <script src="viewer/rvt_reader.js"></script>
 <script src="viewer/cpi_chart.js"></script>
 <script src="viewer/source_replay.js"></script>
-<script src="viewer/replay.js"></script>
+<script src="viewer/replay.js?v=2"></script>
 </body>
 </html>
