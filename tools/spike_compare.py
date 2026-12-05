@@ -411,7 +411,7 @@ def main():
                     stderr=subprocess.PIPE).stdout.decode()
     architecture = re.match(r'RV(32|64)IMA simulator', help_text)
     if not architecture or 'tracing disabled' in help_text:
-        parser.error('expected a riscv-sim build with ENABLE_TRACE=ON')
+        parser.error('expected an RVReplay build with ENABLE_TRACE=ON')
     xlen = int(architecture[1])
     directory = ROOT / f'programs/testcode/prebuilt/rv{xlen}'
     elf = args.elf.resolve() if args.elf else directory / 'riscv_tests.elf'

@@ -42,7 +42,7 @@ RVT1 和 RVT2 都使用一条连续的 gzip 流。回放页从文件开头顺序
 
 ## 源码回放
 
-带 DWARF 的 ELF 可以和同次构建的源码生成本地 `.rvs` 包。项目示例的源码检出和源码包都存放在 `out/sources/`。`source_map.py` 使用 GNU `addr2line` 一次提取地址区间，浏览器按需读取包内的源文件。 [xv6 从构建到回放的步骤](../README.md#xv6-运行与源码回放)
+带 DWARF 的 ELF 可以和同次构建的源码生成本地 `.rvs` 包。示例生成的源码包存放在 `out/sources/`。`source_map.py` 使用 GNU `addr2line` 一次提取地址区间，浏览器按需读取包内的源文件。 [xv6 从构建到回放的步骤](../README.md#xv6-带轨迹运行与源码回放)
 
 在回放页导入 RVT，再点「导入源码包」。源码视图默认跟随 WB 当拍退休的指令，可以点选流水段、用下拉框固定流水段，或在多个内联位置间切换。所选流水段空闲时，上次高亮会淡化并标记为「上次定位」。回放器会核对轨迹机器码和包内 ELF 的对应指令。首版支持单个内核或裸机 ELF。用户态指令显示汇编。
 
@@ -64,12 +64,12 @@ python3 tools/source_map.py "$elf" --source-root "$sources" -o out/sources/my-pr
 
 ### Donut 裸机示例
 
-仓库提供的预编译 `donut.elf` 已包含 DWARF 行号。将配套的 RV64 裸机移植源码放在 `out/sources/donut/`，即可直接生成源码包和轨迹。
+仓库提供的预编译 `donut.elf` 已包含 DWARF 行号，可以用仓库内的 RV64 裸机移植源码直接生成源码包和轨迹。 [移植源码](../programs/testcode/donut/)
 
 ```bash
 mkdir -p out/sources out/traces
 python3 tools/source_map.py programs/testcode/prebuilt/rv64/donut.elf \
-  --source-root out/sources/donut -o out/sources/donut.rvs
+  --source-root programs/testcode/donut -o out/sources/donut.rvs
 ./build/simulator programs/testcode/prebuilt/rv64/donut.elf \
   --stop-pc donut_main --trace out/traces/donut.rvt
 ```

@@ -1,6 +1,8 @@
-# riscv-sim
+# RVReplay
 
-用 C 实现的 RISC-V 五级流水线模拟器。在浏览器里，可以把一行 C 或汇编源码、ELF 中的机器指令，以及这条指令经过 IF、ID、EX、MEM、WB 的各个周期对照起来。支持 RV32IMA、RV64IMA、M/S/U 特权级和 RV64 Sv39 分页。
+**用 C 实现的 RISC-V 五级流水线模拟器**，支持在浏览器逐拍回放。可以对照 C 或汇编源码、ELF 中的机器指令，以及指令经过 IF、ID、EX、MEM、WB 的各个周期。支持 RV32IMA、RV64IMA、M/S/U 特权级和 RV64 Sv39 分页。
+
+![RVReplay 逐拍回放录屏预览](docs/pic/cpu-trace-preview.gif)
 
 ## 源码、汇编与周期如何连在一起
 
@@ -85,7 +87,7 @@ python3 tools/source_map.py programs/xv6/prebuilt/kernel.elf \
   -o out/sources/xv6.rvs
 ```
 
-脚本检出与预编译 ELF 配套的 xv6 版本，应用补丁，重复运行时复用已准备好的源码。生成结果应报告 `27/27` 个源码文件。`--alias` 对应这份内核的 trampoline 虚拟映射。
+脚本检出与预编译 ELF 配套的 xv6 版本并应用 RV64 适配补丁，重复运行时复用已准备好的源码。生成结果应报告 `27/27` 个源码文件。`--alias` 对应这份内核的 trampoline 虚拟映射。 [xv6 补丁](programs/xv6/rv64ima.patch) · [补丁说明](programs/xv6/README.md)
 
 **2. 挂载文件系统并录制同一个 ELF**
 
@@ -163,12 +165,12 @@ python3 tools/source_map.py "$elf" --source-root "$sources" -o out/sources/my-pr
 
 Donut 的原始定点算法可从作者的代码页获取。 [Andy Sloane 的定点 C 源码](https://www.a1k0n.net/2021/01/13/optimizing-donut.html#getting-rid-of-float-too) · [作者的 GitHub Gist](https://gist.github.com/a1k0n/80f48aa8911fffd805316b8ba8f48e83)
 
-仓库的 UART 移植版预编译 ELF 已包含 DWARF 行号。将配套移植源码放在 `out/sources/donut/`，即可用预编译 ELF 生成源码包和轨迹。 [仓库中的 Donut ELF](programs/testcode/prebuilt/rv64/donut.elf)
+仓库提供 RV64 UART 移植源码和带 DWARF 行号的预编译 ELF。可以直接用这两项生成源码包和轨迹。 [移植源码](programs/testcode/donut/) · [Donut ELF](programs/testcode/prebuilt/rv64/donut.elf)
 
 ```bash
 mkdir -p out/sources out/traces
 python3 tools/source_map.py programs/testcode/prebuilt/rv64/donut.elf \
-  --source-root out/sources/donut -o out/sources/donut.rvs
+  --source-root programs/testcode/donut -o out/sources/donut.rvs
 ./build/simulator programs/testcode/prebuilt/rv64/donut.elf \
   --stop-pc donut_main --trace out/traces/donut.rvt
 ```
@@ -181,8 +183,9 @@ python3 tools/source_map.py programs/testcode/prebuilt/rv64/donut.elf \
 mkdir -p out/donut
 riscv64-unknown-elf-gcc -std=c11 -Os -g -ffreestanding -fno-builtin -fno-pie \
   -march=rv64ima_zicsr -mabi=lp64 -mcmodel=medany -msmall-data-limit=0 \
-  -nostdlib -nostartfiles -Wl,--no-relax -T out/sources/donut/link.ld \
-  out/sources/donut/start.S out/sources/donut/donut-rv64.c out/sources/donut/uart_runtime.c \
+  -nostdlib -nostartfiles -Wl,--no-relax -T programs/testcode/donut/link.ld \
+  programs/testcode/donut/start.S programs/testcode/donut/donut-rv64.c \
+  programs/testcode/donut/uart_runtime.c \
   -o out/donut/donut-debug.elf
 ```
 

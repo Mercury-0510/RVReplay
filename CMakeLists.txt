@@ -1,7 +1,7 @@
 # ctest --test-dir 要求 CMake 3.20+。
 cmake_minimum_required(VERSION 3.20)
 
-project(riscv-sim LANGUAGES C)
+project(RVReplay LANGUAGES C)
 
 set(RISCV_XLEN "64" CACHE STRING "Guest register width: 32 or 64")
 set_property(CACHE RISCV_XLEN PROPERTY STRINGS 32 64)
