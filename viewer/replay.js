@@ -2,6 +2,7 @@
 
 const {h, render, Fragment} = preact;
 const byId = (id) => document.getElementById(id);
+const exampleButton = document.querySelector('#open-example[data-example-root]');
 const traceInput = byId('trace-file');
 const imageInput = byId('image-file');
 const imageButton = byId('open-image');
@@ -189,14 +190,12 @@ function updateProgramOptions() {
     }
 }
 
-function readProgramImage(buffer, name) {
+function readProgramImage(buffer, name, source) {
     const words = new Map();
-    for (const [pc, insn] of readRiscvProgram(buffer, xlen, trace.firstPc)) {
+    for (const [pc, insn] of readRiscvProgram(buffer, source.xlen, source.firstPc)) {
         rvtCollectInstruction(words, rvtPcKey(pc), insn);
     }
-    programImage = {words, name, revision: -1, group: 'image'};
-    programImageOption.hidden = false;
-    programViews.clear();
+    return {words, name, revision: -1, group: 'image'};
 }
 
 function imageProgramGroup() {
@@ -1224,57 +1223,92 @@ async function finishTrace(source) {
     }
 }
 
-async function importFile(input) {
-    const file = input.files[0];
-    const isTrace = input === traceInput;
-    if (!file || (!isTrace && !trace)) return;
+async function fetchExample(signal) {
+    const root = new URL(exampleButton.dataset.exampleRoot, document.baseURI);
+    async function download(name) {
+        const response = await fetch(new URL(name, root), {signal});
+        if (!response.ok) throw new Error(name + ' 下载失败（HTTP ' + response.status + '）');
+        return response;
+    }
+    const [traceResponse, imageResponse, sourceResponse] = await Promise.all([
+        download('donut.rvt'), download('donut.elf'), download('donut.rvs')
+    ]);
+    return {
+        traceFile: {name: 'donut.rvt', stream: () => traceResponse.body},
+        imageFile: new File([await imageResponse.blob()], 'donut.elf'),
+        sourceFile: await sourceResponse.blob()
+    };
+}
+
+async function importFiles(input) {
+    const file = input?.files[0];
+    const example = !input;
+    const isTrace = example || input === traceInput;
+    if (!example && (!file || (!isTrace && !trace))) return;
+    const name = example ? 'Donut 示例' : file.name;
     importController?.abort();
     const controller = new AbortController();
+    const {signal} = controller;
     importController = controller;
     pause();
+    exampleButton?.setAttribute('disabled', '');
     if (isTrace) imageButton.disabled = sourceButton.disabled = true;
     importStatus.dataset.error = 'false';
-    importStatus.textContent = '正在读取 ' + file.name;
+    importStatus.textContent = (example ? '正在加载 ' : '正在读取 ') + name;
     let opened;
     try {
-        if (isTrace) {
+        const {traceFile, imageFile, sourceFile} = example ? await fetchExample(signal) : {
+            traceFile: isTrace ? file : null,
+            imageFile: input === imageInput ? file : null,
+            sourceFile: input === sourceInput ? file : null
+        };
+        if (traceFile) {
             let lastProgress = 0;
-            opened = await readRvtTrace(file, {
-                signal: controller.signal,
+            opened = await readRvtTrace(traceFile, {
+                signal,
                 onProgress() {
                     const now = performance.now();
-                    if (opened && !controller.signal.aborted &&
+                    if (opened && !signal.aborted &&
                         (now - lastProgress >= 200 || (playing && timer === null && !cycleRequest))) {
                         lastProgress = now;
                         progressTrace(opened);
                     }
                 }
             });
-            if (controller.signal.aborted) return;
-            loadTrace(opened, file.name);
+        }
+        const source = opened ?? trace;
+        const image = imageFile && readProgramImage(await imageFile.arrayBuffer(), imageFile.name, source);
+        const bundle = sourceFile && await readSourceBundle(sourceFile, source.xlen);
+        signal.throwIfAborted();
+
+        if (opened) {
+            loadTrace(opened, traceFile.name);
             imageInput.value = sourceInput.value = '';
             void finishTrace(opened);
-        } else if (input === sourceInput) {
-            const bundle = await readSourceBundle(file, xlen);
-            if (controller.signal.aborted) return;
+        }
+        if (image) {
+            programImage = image;
+            programImageOption.hidden = false;
+            programViews.clear();
+            showCycle(true);
+        }
+        if (bundle) {
             sourceReplay.setBundle(bundle);
             sourceInput.value = '';
             selectListingMode('source');
             selectWorkspaceView('listing');
-        } else {
-            const content = await file.arrayBuffer();
-            if (controller.signal.aborted) return;
-            readProgramImage(content, file.name);
-            showCycle(true);
         }
+        if (example) seek(158);
     } catch (error) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
+        controller.abort();
         importStatus.dataset.error = 'true';
-        importStatus.textContent = file.name + ' · ' + error.message;
-        input.value = '';
+        importStatus.textContent = name + ' · ' + error.message;
+        if (input) input.value = '';
     } finally {
         if (opened && opened !== trace) void opened.close();
         if (importController === controller) {
+            exampleButton?.removeAttribute('disabled');
             imageButton.disabled = sourceButton.disabled = !trace;
             importController = null;
             updateTraceStatus();
@@ -1282,12 +1316,16 @@ async function importFile(input) {
     }
 }
 
+if (exampleButton) {
+    exampleButton.hidden = false;
+    exampleButton.addEventListener('click', () => importFiles());
+}
 byId('open-trace').addEventListener('click', () => traceInput.click());
 imageButton.addEventListener('click', () => imageInput.click());
 sourceButton.addEventListener('click', () => sourceInput.click());
-traceInput.addEventListener('change', () => importFile(traceInput));
-imageInput.addEventListener('change', () => importFile(imageInput));
-sourceInput.addEventListener('change', () => importFile(sourceInput));
+traceInput.addEventListener('change', () => importFiles(traceInput));
+imageInput.addEventListener('change', () => importFiles(imageInput));
+sourceInput.addEventListener('change', () => importFiles(sourceInput));
 window.addEventListener('pagehide', event => {
     if (event.persisted) return;
     pause();
