@@ -1184,7 +1184,7 @@ function loadTrace(loaded, name) {
     stageDetails.close();
     branchTableDialog.close();
     detailScroll.scrollTop = 0;
-    byId('arch').textContent = 'riscv-sim / RV' + xlen + 'IMA';
+    byId('arch').textContent = 'RV' + xlen + 'IMA';
     byId('replay').hidden = false;
     cpiPanel.inert = true;
     cpiPanel.setAttribute('data-pending', '');
