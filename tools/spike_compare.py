@@ -73,23 +73,27 @@ def parse_commit(pc, insn, body, priv=3):
                 raise ValueError('invalid register write')
             if rd:
                 event.update(wen=1, rd=rd, wdata=value)
-        elif (match := MEM.match(body)):
-            address = int(match[1], 16)
-            if address > 0xffffffffffffffff:
-                raise ValueError('invalid address')
-            if match[2] is None:
-                reads.append(address)
-            else:
-                writes.append((address, int(match[2], 16)))
-        elif (match := CSR.match(body)):
-            if opcode != 0x73 or not (f3 in (1, 2, 3, 5, 6, 7) or insn in (0x30200073, 0x10200073)):
-                raise ValueError('CSR metadata on a non-CSR instruction')
-            address, value = int(match[1]), int(match[3], 16)
-            if address > 0xfff or address in csrs or value > 0xffffffffffffffff:
-                raise ValueError('invalid/duplicate CSR metadata')
-            csrs[address] = value
         else:
-            raise ValueError(f'unsupported Spike commit fields: {body!r}')
+            match = MEM.match(body)
+            if match:
+                address = int(match[1], 16)
+                if address > 0xffffffffffffffff:
+                    raise ValueError('invalid address')
+                if match[2] is None:
+                    reads.append(address)
+                else:
+                    writes.append((address, int(match[2], 16)))
+            else:
+                match = CSR.match(body)
+                if match:
+                    if opcode != 0x73 or not (f3 in (1, 2, 3, 5, 6, 7) or insn in (0x30200073, 0x10200073)):
+                        raise ValueError('CSR metadata on a non-CSR instruction')
+                    address, value = int(match[1]), int(match[3], 16)
+                    if address > 0xfff or address in csrs or value > 0xffffffffffffffff:
+                        raise ValueError('invalid/duplicate CSR metadata')
+                    csrs[address] = value
+                else:
+                    raise ValueError(f'unsupported Spike commit fields: {body!r}')
         body = body[match.end():].strip()
     if len(reads) > 1 or len(writes) > 1:
         raise ValueError('duplicate memory access')
@@ -217,12 +221,16 @@ def read_spike(path, stop, xlen=64):
             current_priv = ((old_status >> 11) & 3 if insn == 0x30200073 else
                             (old_status >> 8) & 1 if insn == 0x10200073 else priv)
             events.append(event)
-        elif (match := EXEC.fullmatch(line)):
+            continue
+        match = EXEC.fullmatch(line)
+        if match:
             if pending is not None:
                 raise ValueError('instruction without commit/trap')
             pending = tuple(int(value, 16) for value in match.groups())
             last_trap = None
-        elif (match := TRAP.fullmatch(line)):
+            continue
+        match = TRAP.fullmatch(line)
+        if match:
             name, pc = match[1], int(match[2], 16)
             if len(reset) != len(RESET_PCS):
                 raise ValueError('trap in Spike reset ROM')
@@ -239,15 +247,17 @@ def read_spike(path, stop, xlen=64):
             events.append(event)
             last_trap, pending, trap_origin = event, None, current_priv
             tval_seen = False
-        elif (match := TVAL.fullmatch(line)):
+            continue
+        match = TVAL.fullmatch(line)
+        if match:
             if last_trap is None or tval_seen:
                 raise ValueError('unexpected/duplicate trap value')
             last_trap['tval'] = int(match[1], 16)
             tval_seen = True
-        elif LABEL.fullmatch(line):
             continue
-        else:
-            raise ValueError(f'{path}:{line_no}: unrecognized Spike log line: {line}')
+        if LABEL.fullmatch(line):
+            continue
+        raise ValueError(f'{path}:{line_no}: unrecognized Spike log line: {line}')
     if len(reset) != len(RESET_PCS) or pending is not None:
         raise ValueError('incomplete Spike instruction log')
     hits = [i for i, e in enumerate(events) if e['type'] == 'commit' and e['pc'] == stop]
@@ -320,7 +330,10 @@ def run_case(sim, spike, elf, out, dut_file):
     raw = out / 'spike-commit.log'
     console = out / 'spike-console.log'
     for stale in (dut_file, raw, console):  # 残留产物会让失败的下一次运行被误读
-        stale.unlink(missing_ok=True)
+        try:
+            stale.unlink()
+        except FileNotFoundError:
+            pass
 
     # 模拟器按符号停机，差分从逐拍轨迹提取架构事件。
     # stderr 收下来是为了失败时能报出原因；模拟器的 clock/retired 汇总行也在
@@ -394,7 +407,8 @@ def main():
     for executable in (sim, spike):
         if not executable.is_file():
             parser.error(f'executable missing: {executable}; see tools/README.md')
-    help_text = run([sim, '--help'], capture_output=True).stdout.decode()
+    help_text = run([sim, '--help'], stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE).stdout.decode()
     architecture = re.match(r'RV(32|64)IMA simulator', help_text)
     if not architecture or 'tracing disabled' in help_text:
         parser.error('expected a riscv-sim build with ENABLE_TRACE=ON')

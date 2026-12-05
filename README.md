@@ -30,7 +30,7 @@ flowchart LR
 
 ### 构建
 
-需要 CMake 3.20+、GCC 或 Clang 和 zlib 开发库。准备 xv6 配套源码需要 Git，生成源码包需要 Python 3.9+ 和 GNU `addr2line`。以下命令在项目根目录执行。
+需要 CMake 3.20+、GCC 或 Clang 和 zlib 开发库。准备 xv6 配套源码需要 Git，生成源码包需要 Python 3.6+ 和 GNU `addr2line`。以下命令在项目根目录执行。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \

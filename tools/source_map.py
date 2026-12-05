@@ -19,13 +19,22 @@ ADDRESS = re.compile(r'^0x[0-9a-fA-F]+$')
 LOCATION = re.compile(r'^(.+):(\d+)(?: \(discriminator \d+\))?$')
 
 
+def is_relative_to(path, other):
+    """Path.is_relative_to 的兼容实现（Python 3.9+ 的内置方法）。"""
+    try:
+        path.relative_to(other)
+    except ValueError:
+        return False
+    return True
+
+
 def resolve_lines(tool, elf, segments):
     """Ask addr2line once for every aligned instruction address."""
     addresses = ''.join(f'{pc:x}\n' for start, code in segments
                         for pc in range(start, start + len(code), 4))
     result = subprocess.run([tool, '-a', '-f', '-i', '-e', str(elf.resolve())],
                             input=addresses, encoding='utf-8', errors='replace',
-                            capture_output=True, check=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     pc = None
     stack = []
     function = None
@@ -47,14 +56,14 @@ def resolve_lines(tool, elf, segments):
 
 def source_file(path, root, prefix):
     original = Path(path)
-    if prefix is not None and original.is_relative_to(prefix):
+    if prefix is not None and is_relative_to(original, prefix):
         original = original.relative_to(prefix)
     parts = original.parts[1:] if original.is_absolute() else original.parts
     if root:
         # Prefer the longest suffix within the selected tree for remapped build paths.
         for index in range(len(parts)):
             candidate = (root / Path(*parts[index:])).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
+            if is_relative_to(candidate, root) and candidate.is_file():
                 return candidate.relative_to(root).as_posix(), candidate
     display = original.name if original.is_absolute() else original.as_posix()
     return display, None

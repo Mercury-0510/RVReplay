@@ -1,6 +1,7 @@
 """轨迹回放、反汇编和模拟器命令行回归。"""
 
 import gzip
+import os
 import struct
 from pathlib import Path
 import subprocess
@@ -27,7 +28,8 @@ class ToolsTest(unittest.TestCase):
 
     def cli(self, tool, *args, code=0):
         result = subprocess.run([sys.executable, str(ROOT/'tools'/tool), *map(str,args)],
-                                capture_output=True, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
@@ -291,11 +293,13 @@ class SimulatorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.trace_enabled = 'tracing disabled' not in subprocess.run(
-            [SIM, '--help'], capture_output=True, text=True, timeout=10).stdout
+            [SIM, '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=10).stdout
 
     def run_sim(self, image, *options, code=0):
         result = subprocess.run([str(SIM), str(image), *map(str, options)],
-                                input='', capture_output=True, text=True, timeout=10)
+                                input='', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, timeout=10)
         self.assertEqual(result.returncode, code, result.stderr)
         return result
 
@@ -341,7 +345,8 @@ class SimulatorTests(unittest.TestCase):
     def test_uart_echo(self):
         image = ROOT / f'programs/testcode/prebuilt/rv{XLEN}/uart16550_echo.elf'
         result = subprocess.run([str(SIM), str(image), '--stop-pc', 'test_done'],
-                                input='Hi\x00!\nignored', capture_output=True, text=True, timeout=10)
+                                input='Hi\x00!\nignored', stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'Hi\x00!\n')
         self.assertIn('status=complete', result.stderr)
@@ -362,7 +367,7 @@ class SimulatorTests(unittest.TestCase):
         for hardlink in (False, True):
             alias = self.directory / ('hardlink' if hardlink else 'symlink')
             if hardlink:
-                alias.hardlink_to(disk)
+                os.link(str(disk), str(alias))
             else:
                 alias.symlink_to(disk)
             self.assertIn('trace output must differ', self.run_sim(
@@ -381,13 +386,16 @@ class SimulatorTests(unittest.TestCase):
             options = ['--trace', str(trace)] if self.trace_enabled else []
             process = subprocess.Popen([str(SIM), str(image), '--max-cycles', '1000000000',
                                         '--throttle', '1000', *options], stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       universal_newlines=True)
+            reaped = False
             try:
                 # Guest output proves startup and handler installation, without a timing sleep.
                 self.assertTrue(select.select([process.stdout], [], [], 10)[0])
                 self.assertEqual(process.stdout.read(1), '!')
                 process.send_signal(number)
                 output, errors = process.communicate(timeout=10)
+                reaped = True
                 self.assertEqual(process.returncode, 128 + number, errors)
                 self.assertEqual(output, '')
                 self.assertIn('status=interrupted', errors)
@@ -396,9 +404,11 @@ class SimulatorTests(unittest.TestCase):
                     self.assertTrue(frames)
                     self.assertIn(f'clock={len(frames)} ', errors)
             finally:
-                if process.poll() is None:
-                    process.kill()
-                process.communicate(timeout=10)
+                # Python 3.6 的 communicate() 不能在文本模式管道关闭后重复调用。
+                if not reaped:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=10)
 
     def test_extended_differential_programs(self):
         output = self.directory / 'riscv-tests.rvt'
@@ -465,7 +475,8 @@ class SimulatorTests(unittest.TestCase):
         options = ['--trace', str(output)] if self.trace_enabled else []
         result = subprocess.run([str(SIM), str(image), '--stop-pc', 'test_done',
                                  '--max-cycles', '100000', *options],
-                                input='Hi\n', capture_output=True, text=True, timeout=10)
+                                input='Hi\n', stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'Hi\n')
         self.assertIn('priv=1 satp=0x0', result.stderr)
