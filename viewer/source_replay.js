@@ -1,0 +1,319 @@
+'use strict';
+
+function sourceIntervalAt(intervals, address) {
+    let lo = 0;
+    let hi = intervals.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (intervals[mid].start <= address) lo = mid + 1;
+        else hi = mid;
+    }
+    const interval = intervals[lo - 1];
+    return interval && address < interval.end ? interval : null;
+}
+
+async function readSourceBundle(file, xlen) {
+    const invalid = () => new Error('源码包索引无效');
+    const header = new DataView(await file.slice(0, 8).arrayBuffer());
+    if (header.byteLength !== 8 || header.getUint32(0, true) !== 0x31535652) {
+        throw new Error('需要由 source_map.py 生成的 .rvs 文件');
+    }
+    const payload = 8 + header.getUint32(4, true);
+    if (payload > file.size) throw invalid();
+    const index = JSON.parse(await file.slice(8, payload).text());
+    if (index?.xlen !== xlen) throw new Error('源码包位宽与轨迹不匹配');
+    const limit = 1n << BigInt(xlen);
+
+    function slice(offset, size) {
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) ||
+            offset < 0 || size < 0 || offset + size > file.size - payload) throw invalid();
+        return file.slice(payload + offset, payload + offset + size);
+    }
+
+    function address(text) {
+        if (typeof text !== 'string' || !/^0x[0-9a-f]+$/i.test(text)) throw invalid();
+        const value = BigInt(text);
+        if (value > limit || value % 4n) throw invalid();
+        return value;
+    }
+
+    function intervals(entries, convert) {
+        let previousEnd = 0n;
+        if (!Array.isArray(entries)) throw invalid();
+        return entries.map(entry => {
+            if (!Array.isArray(entry) || entry.length !== 3) throw invalid();
+            const interval = convert(entry);
+            if (interval.start < previousEnd || interval.end <= interval.start || interval.end > limit) throw invalid();
+            previousEnd = interval.end;
+            return interval;
+        });
+    }
+
+    if (!Array.isArray(index.files) || typeof index.image !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(index.sha256)) throw invalid();
+    const files = index.files.map(([path, offset, size]) => {
+        if (typeof path !== 'string' || !path) throw invalid();
+        return {path, bytes: offset === null ? null : slice(offset, size)};
+    });
+    const segments = intervals(index.segments, ([pc, offset, size]) => {
+        const start = address(pc);
+        const bytes = slice(offset, size);
+        if (size % 4) throw invalid();
+        return {start, end: start + BigInt(size), bytes};
+    });
+    const ranges = intervals(index.ranges, ([first, last, frames]) => {
+        if (!Array.isArray(frames) || !frames.length) throw invalid();
+        const locations = frames.map(([id, line, name]) => {
+            if (!Number.isInteger(id) || !files[id] || !Number.isSafeInteger(line) ||
+                line < 1 || typeof name !== 'string') throw invalid();
+            return {file: files[id], line, name};
+        });
+        return {start: address(first), end: address(last), locations};
+    });
+    const aliases = intervals(index.aliases, ([first, last, link]) => {
+        const start = address(first);
+        const end = address(last);
+        const linked = address(link);
+        const segment = sourceIntervalAt(segments, linked);
+        if (!segment || linked + end - start > segment.end) throw invalid();
+        return {start, end, linked};
+    });
+    if (!segments.length || !ranges.length) throw invalid();
+    await Promise.all(segments.map(async segment => {
+        segment.code = new DataView(await segment.bytes.arrayBuffer());
+        delete segment.bytes;
+    }));
+
+    let lastRange;
+    let lastSegment;
+    function lookup(pc, insn) {
+        let target = BigInt(pc);
+        if (target % 4n) return null;
+        const alias = aliases.length ? sourceIntervalAt(aliases, target) : null;
+        if (alias) target = alias.linked + (target - alias.start);
+        if (!lastRange || target < lastRange.start || target >= lastRange.end) {
+            lastRange = sourceIntervalAt(ranges, target);
+        }
+        if (!lastRange) return null;
+        if (!lastSegment || target < lastSegment.start || target >= lastSegment.end) {
+            lastSegment = sourceIntervalAt(segments, target);
+        }
+        if (!lastSegment || lastSegment.code.getUint32(Number(target - lastSegment.start), true) !== Number(insn)) {
+            return null;
+        }
+        return lastRange.locations;
+    }
+
+    return {image: index.image, fingerprint: index.sha256, lookup};
+}
+
+const sourceTokens = /(?<comment>\/\/.*|\/\*.*?(?:\*\/|$)|^\s*\* .*)|(?<literal>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:0x[\da-fA-F]+|\d+)\b)|(?<keyword>^\s*#\s*\w+|\b(?:auto|break|case|char|const|continue|default|do|double|else|enum|extern|float|for|goto|if|inline|int|long|register|restrict|return|short|signed|sizeof|static|struct|switch|typedef|union|unsigned|void|volatile|while|_Atomic|_Bool|_Static_assert)\b)/g;
+
+function renderSourceCode(element, line) {
+    let offset = 0;
+    for (const token of line.matchAll(sourceTokens)) {
+        const kind = Object.keys(token.groups).find(key => token.groups[key] !== undefined);
+        if (token.index > offset) element.append(line.slice(offset, token.index));
+        const span = document.createElement('span');
+        span.className = 'source-token-' + kind;
+        span.textContent = token[0];
+        element.append(span);
+        offset = token.index + token[0].length;
+    }
+    if (offset < line.length) element.append(line.slice(offset));
+}
+
+function createSourceReplay(panel) {
+    const byId = id => panel.querySelector('#' + id);
+    const stagePicker = byId('source-stage');
+    const follow = byId('source-follow');
+    const inline = byId('source-inline');
+    const path = byId('source-path');
+    const image = byId('source-image');
+    const locationText = byId('source-location');
+    const viewport = byId('source-scroll');
+    const space = byId('source-space');
+    const rows = byId('source-rows');
+    const empty = byId('source-empty');
+    const emptyTitle = byId('source-empty-title');
+    const emptyText = byId('source-empty-text');
+    const instruction = byId('source-instruction');
+    const status = byId('source-status');
+    const rowHeight = parseFloat(getComputedStyle(viewport).getPropertyValue('--source-row-height'));
+    const recentFiles = new Map();
+    let bundle;
+    let frame;
+    let selectedStage;
+    let lastInstruction;
+    let locations;
+    let requestedFile;
+    let currentFile;
+    let currentLines;
+    let activeLine = 0;
+    let rendered;
+
+    function message(title, body) {
+        viewport.hidden = true;
+        empty.hidden = false;
+        emptyTitle.textContent = title;
+        emptyText.textContent = body;
+    }
+
+    function draw() {
+        if (!currentLines || viewport.hidden || !viewport.clientHeight) return;
+        const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - 5);
+        const end = Math.min(currentLines.length, start + Math.ceil(viewport.clientHeight / rowHeight) + 10);
+        if (rendered?.lines === currentLines && rendered.start === start && rendered.end === end) {
+            if (activeLine !== rendered.activeLine) {
+                rows.children[rendered.activeLine - 1 - start]?.removeAttribute('aria-current');
+                rows.children[activeLine - 1 - start]?.setAttribute('aria-current', 'location');
+                rendered.activeLine = activeLine;
+            }
+            return;
+        }
+        const fragment = document.createDocumentFragment();
+        for (let index = start; index < end; index += 1) {
+            const row = document.createElement('div');
+            row.className = 'source-line';
+            if (index + 1 === activeLine) row.setAttribute('aria-current', 'location');
+            const number = document.createElement('span');
+            number.className = 'source-line-number';
+            number.textContent = index + 1;
+            const code = document.createElement('code');
+            renderSourceCode(code, currentLines[index]);
+            row.append(number, code);
+            fragment.append(row);
+        }
+        rows.style.top = start * rowHeight + 'px';
+        rows.replaceChildren(fragment);
+        rendered = {lines: currentLines, start, end, activeLine};
+    }
+
+    function locate() {
+        if (follow.checked && activeLine && !viewport.hidden) {
+            const top = (activeLine - 1) * rowHeight;
+            const visible = viewport.clientHeight;
+            if (top < viewport.scrollTop || top + rowHeight > viewport.scrollTop + visible) {
+                viewport.scrollTop = Math.max(0, top - Math.floor(visible / rowHeight / 3) * rowHeight);
+            }
+        }
+        draw();
+    }
+
+    function showFile(file, lines) {
+        if (currentFile !== file) {
+            currentFile = file;
+            currentLines = lines;
+            viewport.hidden = false;
+            empty.hidden = true;
+            space.style.height = lines.length * rowHeight + 'px';
+            viewport.scrollTop = viewport.scrollLeft = 0;
+        }
+        if (activeLine > lines.length) status.textContent = '源码正文与行号不匹配';
+        locate();
+    }
+
+    function showLocation() {
+        const position = locations?.[Number(inline.value) || 0];
+        activeLine = position?.line ?? 0;
+        if (!position) {
+            draw();
+            return;
+        }
+        const {file, line, name} = position;
+        path.textContent = file.path;
+        path.title = file.path;
+        locationText.textContent = (name ? name + ' · ' : '') + '第 ' + line + ' 行';
+        locationText.title = locationText.textContent;
+        if (file === requestedFile) {
+            if (currentFile === file && currentLines) showFile(file, currentLines);
+            return;
+        }
+        requestedFile = file;
+        currentFile = null;
+        currentLines = null;
+        const known = recentFiles.get(file);
+        if (known) {
+            recentFiles.delete(file);
+            recentFiles.set(file, known);
+            showFile(file, known);
+            return;
+        }
+        if (!file.bytes) {
+            message('源码正文未随包导入', '用构建 ELF 时的源码目录重新生成回放包，即可显示这一行。');
+            return;
+        }
+        message('正在读取源码', file.path);
+        const currentBundle = bundle;
+        file.bytes.text().then(text => {
+            if (bundle !== currentBundle || requestedFile !== file) return;
+            const lines = text.split(/\r\n?|\n/);
+            if (lines.length > 1 && lines.at(-1) === '') lines.pop();
+            recentFiles.set(file, lines);
+            if (recentFiles.size > 4) recentFiles.delete(recentFiles.keys().next().value);
+            showFile(file, lines);
+        }).catch(() => {
+            if (bundle === currentBundle && requestedFile === file) message('源码读取失败', file.path);
+        });
+    }
+
+    function show(nextFrame = frame, selected = selectedStage) {
+        frame = nextFrame;
+        selectedStage = selected;
+        if (panel.hidden || !frame || !bundle) return;
+        const stage = stagePicker.value || selected || 'WB';
+        const info = frame.stages[stage];
+        const key = [stage, frame.fetchPriv, info?.group, info?.state, info?.pc, info?.insn].join('/');
+        if (key === lastInstruction) return;
+        lastInstruction = key;
+        instruction.textContent = info ? stage + ' · ' + info.pc + '  ' +
+            disassembleRiscv(Number(info.insn), BigInt(info.pc), frame.xlen) : stage;
+        instruction.title = instruction.textContent;
+        const retired = stage !== 'WB' || info?.state === 'retired';
+        const eligible = info && retired && frame.fetchPriv !== 0 && frame.fetchPriv !== null &&
+            info.group !== rvtUnknownGroup;
+        const next = eligible ? bundle.lookup(info.pc, info.insn) : null;
+        const reason = next ? '' : !retired ? '本拍无退休指令' : !info ? '本拍该流水段无指令' :
+            frame.fetchPriv === 0 ? '用户态程序的映像待识别' : '本条指令无匹配的源码行';
+        const retained = !info && activeLine > 0 && activeLine <= (currentLines?.length ?? 0);
+        panel.toggleAttribute('data-retained', retained);
+        status.textContent = retained ? reason + ' · 上次定位' : reason;
+        if (retained) return;
+        if (next !== locations) {
+            locations = next;
+            inline.hidden = !locations || locations.length < 2;
+            inline.replaceChildren(...(locations?.map(({file, line, name}, index) =>
+                new Option((name || file.path) + ' · ' + line, index)) ?? []));
+            showLocation();
+        }
+        if (!next && !requestedFile) message(reason, '可以切回汇编查看当前指令。');
+    }
+
+    function setBundle(next) {
+        bundle = next;
+        if (!next) stagePicker.value = '';
+        frame = selectedStage = undefined;
+        lastInstruction = locations = requestedFile = currentFile = currentLines = rendered = null;
+        activeLine = 0;
+        panel.removeAttribute('data-retained');
+        recentFiles.clear();
+        rows.replaceChildren();
+        inline.hidden = true;
+        image.textContent = next?.image ?? '';
+        image.title = next ? 'ELF SHA-256 ' + next.fingerprint : '';
+        path.textContent = '源码';
+        path.removeAttribute('title');
+        locationText.textContent = locationText.title = '';
+        instruction.textContent = instruction.title = status.textContent = '';
+        if (next) message('等待源码位置', '移动时间轴或选择流水段。');
+        else message('导入源码包以开始回放', '使用带 DWARF 的 ELF 和同次构建的源码生成 .rvs 文件。');
+    }
+
+    stagePicker.addEventListener('change', () => show());
+    follow.addEventListener('change', locate);
+    inline.addEventListener('change', showLocation);
+    viewport.addEventListener('scroll', draw);
+    new ResizeObserver(locate).observe(viewport);
+    setBundle(null);
+    return {show, setBundle};
+}

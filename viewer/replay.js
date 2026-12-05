@@ -5,6 +5,8 @@ const byId = (id) => document.getElementById(id);
 const traceInput = byId('trace-file');
 const imageInput = byId('image-file');
 const imageButton = byId('open-image');
+const sourceInput = byId('source-file');
+const sourceButton = byId('open-source');
 const importStatus = byId('import-status');
 const pipeline = byId('pipeline');
 const registers = byId('registers');
@@ -33,25 +35,33 @@ const csrRows = byId('csr-rows');
 const csrScroll = csrRows.closest('.csr-scroll');
 const programScroll = byId('program-scroll');
 const programRows = byId('program-rows');
+const programSource = byId('program-source');
+const programGroup = byId('program-group');
+const programImageOption = programGroup.querySelector('[value="image"]');
 const follow = byId('follow');
+const listingSwitch = byId('listing-switch');
+const assemblyTools = byId('assembly-tools');
+const sourcePanel = byId('source-panel');
+const sourceReplay = createSourceReplay(sourcePanel);
 const workspace = byId('workspace');
 const workspaceTabs = byId('workspace-tabs');
 const viewTabs = Array.from(workspaceTabs.querySelectorAll('[role="tab"]'));
 const branchTab = viewTabs.find(tab => tab.dataset.view === 'predictor');
 const shortViewport = matchMedia('(max-height: 520px)');
+const tabsViewport = matchMedia('(max-width: 1040px), (max-height: 620px)');
 const branchPanel = byId('branch-prediction');
 const branchTableDialog = byId('branch-table-dialog');
 const branchTableBody = byId('branch-table');
 const branchTableCurrent = byId('branch-table-current');
 const cpiPanel = byId('cpi-chart');
-const cpiChart = createCpiChart(cpiPanel, seek);
+const privilege = {0: 'U', 1: 'S', 3: 'M'};
+const cpiChart = createCpiChart(cpiPanel, seek, privilege);
 const rowHeight = parseFloat(getComputedStyle(programScroll).getPropertyValue('--row-height'));
 const stageNames = ['IF', 'ID', 'EX', 'MEM', 'WB'];
 const stateLabels = {
     advance: '前进', idle: '空闲', waiting: '停顿', held: '保留',
     flushed: '冲刷', retired: '退休', trap: '陷阱'
 };
-const privilege = {0: 'U', 1: 'S', 3: 'M'};
 const branchPolicies = {
     none: {label: '顺序取指', rule: 'IF 沿 PC + 4 取指，EX 确定跳转目标。'},
     static: {label: '静态预测', rule: '后向条件分支预测跳转，前向条件分支预测顺序取指。'},
@@ -130,10 +140,12 @@ const factsToDisplay = [
     ['异常原因码', 'cause'], ['tval', 'tval', true]
 ];
 const marks = new Map();
+const programViews = new Map();
+const programGroupOptions = new Map();
 let trace;
 let snapshot;
-let lines = [];
-let instructionLines = new Map();
+let programView;
+let programImage;
 let xlen = 0;
 let importController;
 let cycleRequest;
@@ -156,40 +168,116 @@ function formatValue(hex) {
     return '0x' + word.toString(16).padStart(xlen / 4, '0');
 }
 
-function collectInstructions(words, source) {
-    for (const [pc, word] of source) {
-        const address = wordHex(pc);
-        const insn = '0x' + word.toString(16).padStart(8, '0');
-        const key = address + '/' + insn;
-        if (!words.has(key)) words.set(key, {pc, word, address});
+function programGroupLabel(group) {
+    if (group === 0) return '直接寻址';
+    if (group === rvtUnknownGroup) return '上下文未确认';
+    if (group === 'image') return '导入镜像';
+    if (group === 'all') return '全部地址空间';
+    const root = BigInt(group - 1) << 12n;
+    return 'Sv39 · 页表根 0x' + root.toString(16);
+}
+
+function updateProgramOptions() {
+    if (programGroupOptions.size === trace.instructionGroups.size) return;
+    for (const group of trace.instructionGroups.keys()) {
+        if (programGroupOptions.has(group)) continue;
+        const option = document.createElement('option');
+        option.value = String(group);
+        option.textContent = programGroupLabel(group);
+        programGroup.append(option);
+        programGroupOptions.set(group, option);
     }
 }
 
-function indexProgram(words) {
-    lines = Array.from(words.values()).sort((a, b) =>
+function readProgramImage(buffer, name) {
+    const words = new Map();
+    for (const [pc, insn] of readRiscvProgram(buffer, xlen, trace.firstPc)) {
+        rvtCollectInstruction(words, rvtPcKey(pc), insn);
+    }
+    programImage = {words, name, revision: -1, group: 'image'};
+    programImageOption.hidden = false;
+    programViews.clear();
+}
+
+function imageProgramGroup() {
+    if (!programImage) return undefined;
+    if (programImage.revision === trace.instructionCount) return programImage.group;
+    programImage.revision = trace.instructionCount;
+    let owner = 'image';
+    for (const [group, {words}] of trace.instructionGroups) {
+        if (group === rvtUnknownGroup) continue;
+        let matches = false;
+        for (const [pc, insn] of words) {
+            if (!programImage.words.has(pc)) continue;
+            if (insn instanceof Set || !rvtHasInstruction(programImage.words, pc, insn)) {
+                matches = false;
+                break;
+            }
+            matches = true;
+        }
+        if (!matches) continue;
+        if (owner !== 'image') {
+            owner = 'image';
+            break;
+        }
+        owner = group;
+    }
+    programImage.group = owner;
+    return owner;
+}
+
+function instructionKey(group, address, insn) {
+    return group + '/' + address + '/' + insn;
+}
+
+function collectProgramRows(rows, group, words) {
+    const label = programGroupLabel(group);
+    for (const [addressKey, variants] of words) {
+        const pc = BigInt(addressKey);
+        const address = wordHex(pc);
+        for (const word of variants instanceof Set ? variants : [variants]) {
+            const insn = '0x' + word.toString(16).padStart(8, '0');
+            const key = instructionKey(group, address, insn);
+            if (!rows.has(key)) rows.set(key, {pc, word, address, label});
+        }
+    }
+}
+
+function listingFor(group) {
+    const traceGroup = trace.instructionGroups.get(group);
+    const revision = group === 'all' ? trace.instructionCount : traceGroup?.count ?? 0;
+    const imageGroup = group === 'image' ? 'image' : imageProgramGroup();
+    const image = programImage && (group === 'all' || group === 'image' || group === imageGroup)
+        ? programImage.words : null;
+    const cached = programViews.get(group);
+    if (cached?.revision === revision && cached.image === image &&
+        cached.imageGroup === imageGroup) {
+        if (cached !== programView) {
+            programViews.delete(group);
+            programViews.set(group, cached);
+        }
+        return cached;
+    }
+
+    const rows = new Map();
+    if (group === 'all') {
+        for (const [id, {words}] of trace.instructionGroups) collectProgramRows(rows, id, words);
+    } else if (traceGroup) {
+        collectProgramRows(rows, group, traceGroup.words);
+    }
+    if (image) collectProgramRows(rows, imageGroup, image);
+    const lines = Array.from(rows.values()).sort((a, b) =>
         a.pc === b.pc ? a.word - b.word : a.pc < b.pc ? -1 : 1);
     for (const [index, instruction] of lines.entries()) instruction.index = index;
-    instructionLines = words;
-    byId('program-space').style.height = lines.length * rowHeight + 'px';
-}
-
-function showProgram(imageWords = [], imageName) {
-    const words = new Map();
-    collectInstructions(words, imageWords);
-    collectInstructions(words, trace.instructions);
-    indexProgram(words);
-    byId('program-source').textContent = imageName ?? '轨迹中的指令';
-    programScroll.scrollTop = 0;
-}
-
-function refreshProgram() {
-    const count = instructionLines.size;
-    collectInstructions(instructionLines, trace.instructions);
-    if (instructionLines.size !== count) indexProgram(instructionLines);
+    const listing = {group, revision, image, imageGroup, lines, rows};
+    programViews.delete(group);
+    programViews.set(group, listing);
+    if (programViews.size > 8) programViews.delete(programViews.keys().next().value);
+    return listing;
 }
 
 function instructionFor(stage) {
-    return stage ? instructionLines.get(stage.pc + '/' + stage.insn) : undefined;
+    return stage && programView?.rows.get(instructionKey(stage.group, stage.pc, stage.insn));
 }
 
 function instructionText(instruction) {
@@ -198,7 +286,8 @@ function instructionText(instruction) {
 
 function assembly(info) {
     const instruction = instructionFor(info);
-    return instruction ? instructionText(instruction) : '—';
+    if (instruction) return instructionText(instruction);
+    return info ? (info.assembly ??= disassembleRiscv(Number(info.insn), BigInt(info.pc), xlen)) : '—';
 }
 
 function Pipeline({frame, control, predictionMode, selected, onSelect}) {
@@ -235,7 +324,7 @@ function Registers({values, written}) {
     });
 }
 
-function ProgramRow({index, address, instruction, occupied, selected, count}) {
+function ProgramRow({index, address, instruction, group, occupied, selected, count}) {
     const active = occupied.length > 0;
     const current = occupied.some(entry => entry.name === selected);
     return h('div', {
@@ -248,14 +337,16 @@ function ProgramRow({index, address, instruction, occupied, selected, count}) {
             }, name)
         )),
         h('code', null, address),
-        h('code', null, instruction)
+        h('code', null, instruction, group && h('span', {class: 'program-row-group muted'}, group))
     );
 }
 
 function renderProgram() {
+    if (!programView || programScroll.hidden) return;
+    const {group, lines} = programView;
     if (!lines.length) {
         programRows.style.top = '0';
-        render(h('div', {class: 'program-empty'}, '轨迹没有指令记录'), programRows);
+        render(h('div', {class: 'program-empty'}, '此地址空间暂无指令记录'), programRows);
         return;
     }
     const first = Math.max(0, Math.floor(programScroll.scrollTop / rowHeight) - 4);
@@ -265,6 +356,7 @@ function renderProgram() {
         const instruction = lines[index];
         visible.push(h(ProgramRow, {
             key: index, index, address: instruction.address, instruction: instructionText(instruction),
+            group: group === 'all' ? instruction.label : null,
             occupied: marks.get(index) ?? [], selected, count: lines.length
         }));
     }
@@ -272,7 +364,20 @@ function renderProgram() {
     render(visible, programRows);
 }
 
-function updateProgram(frame, locate) {
+function updateProgram(frame, locate, onlyIfChanged = false) {
+    updateProgramOptions();
+    const stage = frame.stages[selected ?? 'IF'] ?? stageNames.map(name => frame.stages[name]).find(Boolean);
+    const choice = programGroup.value;
+    const group = choice === 'follow' ? (stage?.group ?? frame.group) :
+        programGroupOptions.has(Number(choice)) ? Number(choice) : choice;
+    const listing = listingFor(group);
+    if (onlyIfChanged && listing === programView) return;
+    if (listing !== programView) {
+        if (programView?.group !== group) programScroll.scrollTop = 0;
+        programView = listing;
+        byId('program-space').style.height = listing.lines.length * rowHeight + 'px';
+        programSource.textContent = programGroupLabel(group) + (listing.image ? ' · ' + programImage.name : '');
+    }
     marks.clear();
     for (const name of stageNames) {
         const info = frame.stages[name];
@@ -282,7 +387,7 @@ function updateProgram(frame, locate) {
         sameRow.push({name, state: info.state});
         marks.set(instruction.index, sameRow);
     }
-    const target = instructionFor(frame.stages[selected ?? 'IF'])?.index;
+    const target = instructionFor(stage)?.index;
     if (locate && target !== undefined) {
         const top = programScroll.scrollTop;
         const visibleHeight = programScroll.clientHeight - rowHeight;
@@ -512,6 +617,8 @@ function showDetails(frame, control) {
         fields.push(['预测器更新', branchTraining(mode, retire)]);
     }
     if (info) {
+        fields.push(['取指地址空间', programGroupLabel(info.group)]);
+        fields.push(['取指特权级', privilege[frame.fetchPriv] ?? '上下文未确认']);
         for (const [label, key, numeric] of factsToDisplay) {
             if (info[key] !== undefined) fields.push([label, numeric ? formatValue(info[key]) : info[key]]);
         }
@@ -748,13 +855,27 @@ function updatePlaybackControls() {
     position.textContent = '/ ' + count + (traceComplete ? '' : '…');
 }
 
+function showListing(frame, locate = follow.checked) {
+    if (sourcePanel.hidden) updateProgram(frame, locate);
+    else if (!tabsViewport.matches || workspace.dataset.view === 'listing') sourceReplay.show(frame, selected);
+}
+
+function selectListingMode(mode) {
+    const source = mode === 'source';
+    sourcePanel.hidden = !source;
+    programScroll.hidden = programSource.hidden = assemblyTools.hidden = source;
+    for (const button of listingSwitch.querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', button.dataset.mode === mode);
+    }
+}
+
 function showCycle(locate = follow.checked) {
     const {frame, values} = snapshot;
     const control = frame.control;
     cycleControl.value = cycle;
     updatePlaybackControls();
     cpiChart.showCycle(cycle);
-    if (stageNames.some(name => frame.stages[name] && !instructionFor(frame.stages[name]))) refreshProgram();
+    showListing(frame, locate);
     const summary = [
         'PC ' + frame.pc,
         privilege[frame.priv] ?? frame.priv,
@@ -780,7 +901,6 @@ function showCycle(locate = follow.checked) {
     showDetails(frame, control);
     showControl(frame);
     showBranch(frame);
-    updateProgram(frame, locate);
 }
 
 function pause() {
@@ -902,7 +1022,7 @@ function selectWorkspaceView(view) {
         tab.setAttribute('aria-selected', active);
         tab.tabIndex = active ? 0 : -1;
     }
-    if (view === 'listing') updateProgram(snapshot.frame, follow.checked);
+    if (view === 'listing') showListing(snapshot.frame);
 }
 
 workspaceTabs.addEventListener('click', event => {
@@ -931,7 +1051,17 @@ shortViewport.addEventListener('change', event => {
 
 programScroll.addEventListener('scroll', renderProgram);
 window.addEventListener('resize', renderProgram);
+tabsViewport.addEventListener('change', () => {
+    if (snapshot && !sourcePanel.hidden) showListing(snapshot.frame);
+});
+listingSwitch.addEventListener('click', event => {
+    const button = event.target.closest('[data-mode]');
+    if (!button || !snapshot) return;
+    selectListingMode(button.dataset.mode);
+    showListing(snapshot.frame);
+});
 follow.addEventListener('change', () => updateProgram(snapshot.frame, follow.checked));
+programGroup.addEventListener('change', () => updateProgram(snapshot.frame, follow.checked));
 numberControl.addEventListener('change', () => showCycle(false));
 cycleControl.addEventListener('input', () => seek(Number(cycleControl.value)));
 
@@ -1041,6 +1171,15 @@ function loadTrace(loaded, name) {
     xlen = trace.xlen;
     cycle = 1;
     resetCycleTarget();
+    programView = undefined;
+    programImage = undefined;
+    programViews.clear();
+    for (const option of programGroupOptions.values()) option.remove();
+    programGroupOptions.clear();
+    programGroup.value = 'follow';
+    programImageOption.hidden = true;
+    sourceReplay.setBundle(null);
+    selectListingMode('assembly');
     selected = null;
     stageDetails.close();
     branchTableDialog.close();
@@ -1051,7 +1190,6 @@ function loadTrace(loaded, name) {
     cpiPanel.setAttribute('data-pending', '');
     byId('cpi-pending').textContent = '读完轨迹后生成 CPI 概览';
     cpiChart.clear();
-    showProgram();
     showCycle();
 }
 
@@ -1059,6 +1197,7 @@ function progressTrace(source) {
     if (trace !== source) return;
     updatePlaybackControls();
     updateTraceStatus();
+    if (sourcePanel.hidden) updateProgram(snapshot.frame, follow.checked, true);
     schedulePlayback();
 }
 
@@ -1067,8 +1206,6 @@ async function finishTrace(source) {
         await source.done;
         if (trace !== source) return;
         traceComplete = true;
-        refreshProgram();
-        updateProgram(snapshot.frame, follow.checked);
         progressTrace(source);
         byId('cpi-pending').textContent = '正在生成 CPI 概览';
         const controller = new AbortController();
@@ -1095,7 +1232,7 @@ async function importFile(input) {
     const controller = new AbortController();
     importController = controller;
     pause();
-    if (isTrace) imageButton.disabled = true;
+    if (isTrace) imageButton.disabled = sourceButton.disabled = true;
     importStatus.dataset.error = 'false';
     importStatus.textContent = '正在读取 ' + file.name;
     let opened;
@@ -1115,12 +1252,19 @@ async function importFile(input) {
             });
             if (controller.signal.aborted) return;
             loadTrace(opened, file.name);
-            imageInput.value = '';
+            imageInput.value = sourceInput.value = '';
             void finishTrace(opened);
+        } else if (input === sourceInput) {
+            const bundle = await readSourceBundle(file, xlen);
+            if (controller.signal.aborted) return;
+            sourceReplay.setBundle(bundle);
+            sourceInput.value = '';
+            selectListingMode('source');
+            selectWorkspaceView('listing');
         } else {
             const content = await file.arrayBuffer();
             if (controller.signal.aborted) return;
-            showProgram(readRiscvProgram(content, xlen, trace.firstPc), file.name);
+            readProgramImage(content, file.name);
             showCycle(true);
         }
     } catch (error) {
@@ -1131,7 +1275,7 @@ async function importFile(input) {
     } finally {
         if (opened && opened !== trace) void opened.close();
         if (importController === controller) {
-            imageButton.disabled = !trace;
+            imageButton.disabled = sourceButton.disabled = !trace;
             importController = null;
             updateTraceStatus();
         }
@@ -1140,8 +1284,10 @@ async function importFile(input) {
 
 byId('open-trace').addEventListener('click', () => traceInput.click());
 imageButton.addEventListener('click', () => imageInput.click());
+sourceButton.addEventListener('click', () => sourceInput.click());
 traceInput.addEventListener('change', () => importFile(traceInput));
 imageInput.addEventListener('change', () => importFile(imageInput));
+sourceInput.addEventListener('change', () => importFile(sourceInput));
 window.addEventListener('pagehide', event => {
     if (event.persisted) return;
     pause();

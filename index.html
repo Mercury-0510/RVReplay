@@ -17,15 +17,17 @@
         <div class="imports" role="group" aria-label="本地文件">
             <button id="open-trace" class="import-action" type="button">导入轨迹</button>
             <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
+            <button id="open-source" class="import-action" type="button" disabled>导入源码包</button>
             <input id="trace-file" type="file" accept=".rvt" hidden>
             <input id="image-file" type="file" hidden>
+            <input id="source-file" type="file" accept=".rvs" hidden>
         </div>
     </header>
     <div id="replay" hidden>
         <div id="workspace" class="workspace" data-view="inspector">
             <div id="workspace-tabs" class="workspace-tabs" role="tablist" aria-label="回放面板">
                 <button type="button" role="tab" data-view="inspector" aria-controls="inspector-panel" aria-selected="true">流水线</button>
-                <button type="button" role="tab" data-view="listing" aria-controls="listing-panel" aria-selected="false" tabindex="-1">汇编</button>
+                <button type="button" role="tab" data-view="listing" aria-controls="listing-panel" aria-selected="false" tabindex="-1">程序</button>
                 <button type="button" role="tab" data-view="predictor" aria-controls="branch-prediction" aria-selected="false" tabindex="-1" hidden>分支预测</button>
                 <button type="button" role="tab" data-view="control" aria-controls="control-panel" aria-selected="false" tabindex="-1">控制状态</button>
                 <button type="button" role="tab" data-view="cpi" aria-controls="cpi-chart" aria-selected="false" tabindex="-1">CPI</button>
@@ -36,6 +38,11 @@
                         <h2 id="cpi-title" title="Cycles Per Instruction · 每条指令的平均周期数">CPI</h2>
                         <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
                         <span id="cpi-sample" class="cpi-sample muted mono"></span>
+                        <div class="cpi-legend" role="group" aria-label="曲线颜色对应的特权级">
+                            <span data-privilege="U">U</span>
+                            <span data-privilege="S">S</span>
+                            <span data-privilege="M">M</span>
+                        </div>
                     </div>
                     <div class="cpi-window-controls">
                         <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
@@ -44,7 +51,7 @@
                     </div>
                 </div>
                 <div class="cpi-plot">
-                    <canvas id="cpi-plot" role="img" aria-label="按周期显示窗口 CPI 的折线图" title="点击跳转，拖动平移"></canvas>
+                    <canvas id="cpi-plot" role="img" aria-label="按特权级着色的窗口 CPI 折线图" title="点击跳转，拖动平移"></canvas>
                     <span id="cpi-pending" class="cpi-pending muted"></span>
                     <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
                     <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
@@ -67,18 +74,62 @@
 
             <section id="listing-panel" class="listing" data-panel="listing" role="tabpanel" aria-labelledby="program-title">
                 <div class="section-head">
+                    <h2 id="program-title" class="visually-hidden">程序回放</h2>
                     <div class="group">
-                        <h2 id="program-title">汇编</h2>
+                        <div id="listing-switch" class="listing-switch" role="group" aria-label="程序视图">
+                            <button type="button" data-mode="assembly" aria-pressed="true" aria-controls="program-scroll">汇编</button>
+                            <button type="button" data-mode="source" aria-pressed="false" aria-controls="source-panel">源码</button>
+                        </div>
                         <span id="program-source" class="muted"></span>
                     </div>
-                    <label class="follow"><input type="checkbox" id="follow" checked>自动跟随</label>
+                    <div id="assembly-tools" class="group">
+                        <select id="program-group" aria-label="汇编地址空间">
+                            <option value="follow">跟随流水段</option>
+                            <option value="all">全部</option>
+                            <option value="image" hidden>导入镜像</option>
+                        </select>
+                        <label class="follow"><input type="checkbox" id="follow" checked>自动定位</label>
+                    </div>
                 </div>
-                <div id="program-scroll" class="program-scroll" role="region" aria-labelledby="program-title" tabindex="0">
+                <div id="program-scroll" class="program-scroll" role="region" aria-label="汇编列表" tabindex="0">
                     <div class="program-head" aria-hidden="true"><span>阶段</span><span>地址</span><span>指令</span></div>
                     <div id="program-space" class="program-space">
                         <div id="program-rows" class="program-rows" role="list" aria-label="反汇编指令"></div>
                     </div>
                 </div>
+                <section id="source-panel" class="source-panel" aria-label="源码回放" hidden>
+                    <header class="source-header">
+                        <div class="source-document">
+                            <div class="source-breadcrumb mono">
+                                <span id="source-image"></span>
+                                <strong id="source-path"></strong>
+                            </div>
+                            <span id="source-location" class="source-location mono"></span>
+                        </div>
+                        <div class="source-actions">
+                            <select id="source-stage" aria-label="源码跟随的流水段">
+                                <option value="">自动（默认 WB）</option>
+                                <option>IF</option>
+                                <option>ID</option>
+                                <option>EX</option>
+                                <option>MEM</option>
+                                <option>WB</option>
+                            </select>
+                            <select id="source-inline" aria-label="内联源码位置" hidden></select>
+                            <label class="follow"><input type="checkbox" id="source-follow" checked>自动定位</label>
+                        </div>
+                    </header>
+                    <div id="source-scroll" class="source-scroll" role="region" aria-label="源码正文" tabindex="0" hidden>
+                        <div id="source-space" class="source-space"><div id="source-rows"></div></div>
+                    </div>
+                    <div id="source-empty" class="source-empty">
+                        <div><strong id="source-empty-title"></strong><p id="source-empty-text"></p></div>
+                    </div>
+                    <footer class="source-footer">
+                        <code id="source-instruction"></code>
+                        <span id="source-status"></span>
+                    </footer>
+                </section>
             </section>
 
             <div id="inspector-panel" class="inspector" data-panel="inspector" role="tabpanel" aria-labelledby="pipeline-title">
@@ -192,6 +243,7 @@
 <script src="viewer/rvt_page_store.js"></script>
 <script src="viewer/rvt_reader.js"></script>
 <script src="viewer/cpi_chart.js"></script>
+<script src="viewer/source_replay.js"></script>
 <script src="viewer/replay.js"></script>
 </body>
 </html>

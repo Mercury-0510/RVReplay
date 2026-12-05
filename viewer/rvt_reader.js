@@ -1,6 +1,6 @@
 'use strict';
 
-// RVT wire format: see docs/trace-format.md.
+// RVT stores columnar cycle records in a gzip stream.
 function rvtBufferedInput(read, capacity) {
     const input = {bytes: new Uint8Array(capacity), offset: 0, end: 0, done: false};
     let pending;
@@ -84,6 +84,34 @@ function rvtSetBranchCounter(table, pc, value) {
     table[offset] = (table[offset] & ~(3 << shift)) | ((value & 3) << shift);
 }
 
+const rvtUnknownGroup = 'unknown';
+
+function rvtAddressSpace(priv, satpLow, satpHigh) {
+    const mode = satpHigh >>> 28;
+    if (priv === 3 || mode === 0) return 0;
+    if (mode !== 8 || (priv !== 0 && priv !== 1)) return rvtUnknownGroup;
+    // The simulator supports Sv39 with ASIDLEN=0. Reserve zero for direct addressing.
+    return (satpHigh & 0xfff) * 0x100000000 + satpLow + 1;
+}
+
+function rvtPcKey(pc) {
+    return pc <= Number.MAX_SAFE_INTEGER ? Number(pc) : pc;
+}
+
+function rvtCollectInstruction(words, pc, insn) {
+    const seen = words.get(pc);
+    if (seen === insn || seen instanceof Set && seen.has(insn)) return false;
+    if (seen === undefined) words.set(pc, insn);
+    else if (seen instanceof Set) seen.add(insn);
+    else words.set(pc, new Set([seen, insn]));
+    return true;
+}
+
+function rvtHasInstruction(words, pc, insn) {
+    const seen = words?.get(pc);
+    return seen === insn || seen instanceof Set && seen.has(insn);
+}
+
 async function readRvtTrace(file, {signal, onProgress} = {}) {
     const names = ['IF', 'ID', 'EX', 'MEM', 'WB'];
     const states = [null, 'advance', 'waiting', 'held', 'flushed', 'retired', 'trap'];
@@ -99,6 +127,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const stageWidth = 14;
     const wbState = stageStart + (names.length - 1) * stageWidth;
     const csrStart = stageStart + names.length * stageWidth;
+    const satpField = csrStart + csrs.indexOf('satp');
     const exPredictedField = csrStart + csrs.length;
     const exActualField = exPredictedField + 1;
     const modeCount = Math.ceil((exActualField + 1) / 4);
@@ -106,6 +135,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const blockHeaderSize = 2 + modeCount;
     const maxBlockSize = blockHeaderSize + blockSize * (exActualField + 1) * 10;
     const pageLimit = 6 * 1024 * 1024;
+    const privilegeShift = 12;
     const eventField = 8;
     const writeField = 9;
     const predictionModes = ['none', 'static', '1bit', '2bit'];
@@ -123,7 +153,8 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const blockCache = new Map();
     const frameCache = new Map();
     const pageCache = new Map();
-    const instructionMap = new Map();
+    const instructionGroups = new Map();
+    let instructionCount = 0;
     const lifetime = new AbortController();
     let store;
     let reader;
@@ -161,6 +192,21 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const hex = (value, digits) => '0x' + value.toString(16).padStart(digits, '0');
     const word = value => hex(BigInt.asUintN(xlen, value), xlen / 4);
     const wide = (low, high) => high ? BigInt(low) | (BigInt(high) << 32n) : BigInt(low);
+
+    function getInstructionGroup(id) {
+        let group = instructionGroups.get(id);
+        if (!group) {
+            group = {id, words: new Map(), count: 0};
+            instructionGroups.set(id, group);
+        }
+        return group;
+    }
+
+    function collectInstruction(group, pc, insn) {
+        if (!rvtCollectInstruction(group.words, pc, insn)) return;
+        group.count += 1;
+        instructionCount += 1;
+    }
 
     function modeAt(bytes, base, field) {
         return (bytes[base + 2 + (field >> 2)] >> (2 * (field % 4))) & 3;
@@ -224,7 +270,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
 
     function blockIndex(bytes, base, block, indexState) {
         const {count} = block;
-        const {registerCheckpoint, scratch, branchRows, wbMissRows, branchUpdates} = indexState;
+        const {registerCheckpoint, scratch, branchRows, wbMissRows, branchUpdates, privilegeRows} = indexState;
         const predicts = branchPrediction !== null;
         let retired = indexState.retired;
         let branches = 0;
@@ -239,6 +285,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         for (let row = 0; row < count; row += 1) {
             const event = events[row];
             if (events[row + count] || event >>> (predicts ? 25 : 18)) throw new Error('RVT 帧标记无效');
+            if (writeback[row + count] || writeback[row] >= states.length) throw new Error('RVT 流水段状态无效');
             if (event & wbBranch) {
                 if (writeback[row] !== 5) throw new Error('RVT 分支退休状态无效');
                 if (dynamicPrediction) branchUpdates[branches] = (event >>> wbCounterShift) & 3;
@@ -260,13 +307,34 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         }
         indexState.retired = retired;
 
-        const flags = decodeColumn(bytes, base, block, 2, scratch[0]);
+        const flags = decodeColumn(bytes, base, block, 2, scratch[3]);
+        let privilege = (flags[0] >> privilegeShift) & 3;
+        let privilegeChanges = 0;
+        block.firstPrivilege = privilege;
         for (let row = 0; row < count; row += 1) {
             const bits = flags[row];
             if (flags[row + count] || bits >>> (predicts ? 22 : 14)) throw new Error('RVT 帧标记无效');
             if (((bits >> 2) & 3) >= redirects.length || ((bits >> 6) & 7) >= stalls.length ||
                 ((bits >> 9) & 7) >= flushes.length) throw new Error('RVT 控制状态无效');
             if ((bits & exMiss) && !(bits & exResolved)) throw new Error('RVT 分支判定状态无效');
+            const current = (bits >> privilegeShift) & 3;
+            if (current !== privilege) {
+                privilegeRows[privilegeChanges++] = (row << 2) | current;
+                privilege = current;
+            }
+        }
+        if (privilegeChanges) {
+            // Changing rows are usually sparse. Use two bits per cycle when that is smaller.
+            const packedBytes = Math.ceil(count / 4);
+            if (privilegeChanges * 2 <= packedBytes) {
+                block.privileges = privilegeRows.slice(0, privilegeChanges);
+            } else {
+                const packed = new Uint8Array(packedBytes);
+                for (let row = 0; row < count; row += 1) {
+                    packed[row >>> 2] |= ((flags[row] >> privilegeShift) & 3) << ((row & 3) * 2);
+                }
+                block.privileges = packed;
+            }
         }
         if (predicts) {
             block.branchesBefore = indexState.branches;
@@ -282,31 +350,36 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
             block.branchCounterBefore = indexState.branchCounter;
             block.branchTableBefore = indexState.branchTable;
         }
-        for (let index = 0; index < names.length; index += 1) {
-            const stage = stageStart + index * stageWidth;
-            if (modeAt(bytes, base, stage) === 0) continue;
-            const state = decodeColumn(bytes, base, block, stage, scratch[0]);
-            const pcs = decodeColumn(bytes, base, block, stage + 1, scratch[1]);
-            const insns = decodeColumn(bytes, base, block, stage + 2, scratch[2]);
-            if (stage === wbState && lastRetiredBranch >= 0) {
-                indexState.branchCounter = rvtPackBranchCounter(pcs[lastRetiredBranch], branchUpdates[branches - 1]);
-                const table = block.branchTableBefore.slice();
-                for (let i = 0; i < branches; i += 1) {
-                    rvtSetBranchCounter(table, pcs[branchRows[i]], branchUpdates[i]);
-                }
-                indexState.branchTable = table;
+        if (lastRetiredBranch >= 0) {
+            const pcs = decodeColumn(bytes, base, block, wbState + 1, scratch[0]);
+            indexState.branchCounter = rvtPackBranchCounter(pcs[lastRetiredBranch], branchUpdates[branches - 1]);
+            const table = block.branchTableBefore.slice();
+            for (let i = 0; i < branches; i += 1) {
+                rvtSetBranchCounter(table, pcs[branchRows[i]], branchUpdates[i]);
             }
-            for (let row = 0; row < count; row += 1) {
-                if (state[row + count] || state[row] >= states.length) throw new Error('RVT 流水段状态无效');
-                if (!state[row]) continue;
-                const high = pcs[row + count];
-                const pc = high <= 0x1fffff ? pcs[row] + high * 0x100000000 : wide(pcs[row], high);
-                const insn = insns[row];
-                const seen = instructionMap.get(pc);
-                if (seen === undefined) instructionMap.set(pc, insn);
-                else if (seen instanceof Set) seen.add(insn);
-                else if (seen !== insn) instructionMap.set(pc, new Set([seen, insn]));
-            }
+            indexState.branchTable = table;
+        }
+        const satp = xlen === 64 && modeAt(bytes, base, satpField)
+            ? decodeColumn(bytes, base, block, satpField, scratch[4]) : null;
+        block.satpBeforeLow = indexState.satpLow;
+        block.satpBeforeHigh = indexState.satpHigh;
+        indexState.satpLow = satp ? satp[count - 1] : 0;
+        indexState.satpHigh = satp ? satp[2 * count - 1] : 0;
+        if (modeAt(bytes, base, stageStart) === 0) return;
+        const state = decodeColumn(bytes, base, block, stageStart, scratch[0]);
+        const pcs = decodeColumn(bytes, base, block, stageStart + 1, scratch[1]);
+        const insns = decodeColumn(bytes, base, block, stageStart + 2, scratch[2]);
+        const causes = modeAt(bytes, base, stageStart + 3)
+            ? decodeColumn(bytes, base, block, stageStart + 3, scratch[5]) : null;
+        let group;
+        for (let row = 0; row < count; row += 1) {
+            if (state[row + count] || state[row] >= states.length) throw new Error('RVT 流水段状态无效');
+            if (state[row] !== 1 || causes?.[row]) continue;
+            const high = pcs[row + count];
+            const pc = high <= 0x1fffff ? pcs[row] + high * 0x100000000 : wide(pcs[row], high);
+            const space = satp ? rvtAddressSpace(flags[row] & 3, satp[row], satp[row + count]) : 0;
+            if (group?.id !== space) group = getInstructionGroup(space);
+            collectInstruction(group, pc, insns[row]);
         }
     }
 
@@ -348,13 +421,16 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
             branches: 0,
             misses: 0,
             branchCounter: 0,
+            satpLow: 0,
+            satpHigh: 0,
             // Four two-bit predictor entries fit in each checkpoint byte.
             branchTable: dynamicPrediction ? new Uint8Array(rvtBranchEntries / 4) : null,
             branchUpdates: dynamicPrediction ? new Uint8Array(blockSize) : null,
             branchRows: new Uint16Array(blockSize),
             wbMissRows: new Uint16Array(blockSize),
+            privilegeRows: new Uint16Array(blockSize),
             registerCheckpoint: new Uint32Array(64),
-            scratch: Array.from({length: 3}, () => new Uint32Array(blockSize * 2))
+            scratch: Array.from({length: 6}, () => new Uint32Array(blockSize * 2))
         };
         let indexedCycles = 0;
         let pageId = 0;
@@ -452,6 +528,16 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         if (cycle === 0) return 0;
         const block = blockAt(cycle);
         return block.retiredBefore + retiredInBlock(block, cycle - block.start);
+    }
+
+    function privilegeAt(cycle) {
+        const block = blockAt(cycle);
+        const modes = block.privileges;
+        if (!modes) return block.firstPrivilege;
+        const row = cycle - block.start;
+        if (modes instanceof Uint8Array) return (modes[row >>> 2] >> ((row & 3) * 2)) & 3;
+        const next = rvtLowerBound(modes, (row + 1) << 2);
+        return next ? modes[next - 1] & 3 : block.firstPrivilege;
     }
 
     function retiredInBlock(block, row) {
@@ -598,14 +684,23 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         return Array.from({length: 32}, (_, rd) => wide(entry.registers[rd], entry.registers[rd + 32]));
     }
 
-    function readStage(value, index) {
+    function readStage(value, index, space) {
         const start = stageStart + index * stageWidth;
         const state = Number(value(start));
         if (state === 0) return null;
+        if (state >= states.length) throw new Error('RVT 流水段状态无效');
         const insn = value(start + 2);
         const opcode = insn & 0x7fn;
-        const stage = {pc: word(value(start + 1)), insn: hex(insn, 8), state: states[state]};
+        const address = value(start + 1);
         const cause = value(start + 3);
+        const pc = rvtPcKey(address);
+        const confirmed = (index !== 0 || !cause) &&
+            rvtHasInstruction(instructionGroups.get(space)?.words, pc, Number(insn));
+        const group = confirmed ? space : rvtUnknownGroup;
+        if (!confirmed && (index !== 0 || !cause)) {
+            collectInstruction(getInstructionGroup(group), pc, Number(insn));
+        }
+        const stage = {pc: word(address), insn: hex(insn, 8), state: states[state], group};
         if (cause) {
             stage.cause = Number(cause - 1n);
             stage.tval = word(value(start + 4));
@@ -683,8 +778,20 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         const pc = word(value(0));
         const flags = Number(value(2));
         const event = Number(value(eventField));
+        const satp = columnAt(entry, satpField);
+        const priv = (flags >> privilegeShift) & 3;
+        const startPriv = flags & 3;
+        const space = rvtAddressSpace(priv, satp[row], satp[row + block.count]);
+        // A write to satp or a privilege change flushes the pipeline before IF runs.
+        // The latches reported on that cycle still belong to the context at its start.
+        const previousSpace = rvtAddressSpace(startPriv,
+            row ? satp[row - 1] : block.satpBeforeLow,
+            row ? satp[row - 1 + block.count] : block.satpBeforeHigh);
+        const contextChanged = previousSpace !== space || startPriv !== priv;
+        const contextUnclear = contextChanged && (((flags >> 9) & 7) !== 4 || columnAt(entry, stageStart)[row]);
+        const stageSpace = contextUnclear ? rvtUnknownGroup : previousSpace;
         const stages = {};
-        for (const [index, name] of names.entries()) stages[name] = readStage(value, index);
+        for (const [index, name] of names.entries()) stages[name] = readStage(value, index, stageSpace);
         const rd = event & 31;
         const irq = (event >> 9) & 127;
         const write = stages.WB?.state === 'retired' && rd ? {rd, value: word(value(writeField))} : null;
@@ -709,8 +816,9 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         }
         const frame = {
             cycle, xlen, pc, next_pc: word(value(1)), retired: block.retiredBefore + retiredInBlock(block, row),
-            priv: (flags >> 12) & 3, redirect, halted: Boolean(flags & 16), irq_draining: Boolean(flags & 32),
-            stages, control, write, trap
+            priv, fetchPriv: contextUnclear ? null : startPriv, redirect,
+            halted: Boolean(flags & 16), irq_draining: Boolean(flags & 32),
+            stages, control, write, trap, group: space
         };
         if ((flags & (ifFlow | exResolved)) || (event & wbBranch)) {
             frame.branch = readBranch(value, frame.next_pc, flags, event, stages);
@@ -718,17 +826,6 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         return keepRecent(frameCache, cycle, frame, 4);
     }
 
-    const instructions = {
-        *[Symbol.iterator]() {
-            for (const [pc, variants] of instructionMap) {
-                if (variants instanceof Set) {
-                    for (const insn of variants) yield [BigInt(pc), insn];
-                } else {
-                    yield [BigInt(pc), variants];
-                }
-            }
-        }
-    };
     const done = index().catch(async error => {
         failBeforeOpen(error);
         await reader.cancel().catch(() => {});
@@ -744,7 +841,8 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     }
     return {
         get cycleCount() { return cycleCount; },
-        xlen, firstPc, branchPrediction, retiredAt, branchStatsAt, branchStateAt, branchTableAt,
-        isPrepared, prepare, frameAt, registersAt, instructions, done, close
+        get instructionCount() { return instructionCount; },
+        xlen, firstPc, branchPrediction, retiredAt, privilegeAt, branchStatsAt, branchStateAt, branchTableAt,
+        isPrepared, prepare, frameAt, registersAt, instructionGroups, done, close
     };
 }
