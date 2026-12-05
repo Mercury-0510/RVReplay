@@ -4,7 +4,7 @@
 
 ![RVReplay 逐拍回放录屏预览](docs/pic/cpu-trace-preview.gif)
 
-点击「加载 Donut 示例」可一键导入轨迹、镜像和源码包，跳到第 `158` 拍查看源码回放。 [在线回放器](https://mercury-0510.github.io/riscv-sim/)
+点击「加载 Donut 示例」可一键导入轨迹、镜像和源码包，跳到第 `158` 拍查看源码回放。 [在线回放器](https://mercury-0510.github.io/RVReplay/)
 
 ## 源码、汇编与周期如何连在一起
 
@@ -108,7 +108,7 @@ fi
 
 **3. 在浏览器对照源码、汇编和周期**
 
-1. 用 Chrome 或 Edge 打开本地 `tools/trace_view.html`，或进入[在线回放器](https://mercury-0510.github.io/riscv-sim/)。
+1. 用 Chrome 或 Edge 打开本地 `tools/trace_view.html`，或进入[在线回放器](https://mercury-0510.github.io/RVReplay/)。
 2. 点「导入轨迹」，选择 `out/traces/xv6-main.rvt`，再点「导入源码包」，选择 `out/sources/xv6.rvs`。
 3. 在底栏跳转至第 `113` 拍。源码视图选择「自动（默认 WB）」，应看到 `kernel/main.c` 第 `12` 行高亮。
 4. 切到「汇编」，在同一拍找到带 WB 标记的 `0x800015b8`。点选流水段可查看它的地址、指令和锁存值。
