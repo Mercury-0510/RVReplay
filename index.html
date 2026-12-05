@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>RVReplay · CPU 回放</title>
-<link rel="stylesheet" href="viewer/replay.css">
+<link rel="stylesheet" href="viewer/replay.css?v=3">
 </head>
 <body>
 <main>
@@ -20,9 +20,11 @@
                 data-example-root="examples/donut/">加载 Donut 示例（约 1 MB）</button>
             <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
             <button id="open-source" class="import-action" type="button" disabled>导入源码包</button>
+            <button id="open-user-source" class="import-action" type="button" disabled>导入用户态源码</button>
             <input id="trace-file" type="file" accept=".rvt" hidden>
             <input id="image-file" type="file" hidden>
             <input id="source-file" type="file" accept=".rvs" hidden>
+            <input id="user-source-files" type="file" accept=".rvs,.rvsm" multiple hidden>
         </div>
     </header>
     <div id="replay" hidden>
@@ -40,7 +42,7 @@
                         <h2 id="cpi-title" title="Cycles Per Instruction · 每条指令的平均周期数">CPI</h2>
                         <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
                         <span id="cpi-sample" class="cpi-sample muted mono"></span>
-                        <div class="cpi-legend" role="group" aria-label="曲线颜色对应的特权级">
+                        <div class="cpi-legend" role="group" aria-label="曲线和填充颜色对应的特权级">
                             <span data-privilege="U">U</span>
                             <span data-privilege="S">S</span>
                             <span data-privilege="M">M</span>
@@ -53,7 +55,8 @@
                     </div>
                 </div>
                 <div class="cpi-plot">
-                    <canvas id="cpi-plot" role="img" aria-label="按特权级着色的窗口 CPI 折线图" title="点击跳转，拖动平移"></canvas>
+                    <canvas id="cpi-plot" role="img" aria-label="按特权级着色的窗口 CPI 折线图" aria-keyshortcuts="= -"
+                        title="滚轮缩放，Shift + 滚轮微调，+ / − 以当前拍缩放，点击跳转，拖动平移"></canvas>
                     <span id="cpi-pending" class="cpi-pending muted"></span>
                     <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
                     <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
@@ -61,7 +64,7 @@
                 </div>
                 <div class="cpi-navigation">
                     <div id="cpi-navigator" role="group" aria-label="CPI 时间轴"
-                        title="拖动两端缩放，拖动中间平移，双击返回全览">
+                        title="彩色短竖线标出特权态切换，从上到下为 U、S、M。拖动选区边缘缩放，双击返回全览。">
                         <div id="cpi-viewport">
                             <button id="cpi-range-start" class="cpi-range-edge" role="slider" type="button"
                                 aria-label="可见范围起点" disabled></button>
@@ -69,6 +72,7 @@
                             <button id="cpi-range-end" class="cpi-range-edge" role="slider" type="button"
                                 aria-label="可见范围终点" disabled></button>
                         </div>
+                        <canvas id="cpi-privilege-switches" aria-hidden="true"></canvas>
                         <span id="cpi-overview-cursor" aria-hidden="true" hidden></span>
                     </div>
                 </div>
@@ -243,9 +247,9 @@
 <script src="viewer/vendor/preact-10.29.8.umd.js"></script>
 <script src="lib/riscv_disasm.js"></script>
 <script src="viewer/rvt_page_store.js"></script>
-<script src="viewer/rvt_reader.js"></script>
-<script src="viewer/cpi_chart.js"></script>
-<script src="viewer/source_replay.js"></script>
-<script src="viewer/replay.js?v=2"></script>
+<script src="viewer/rvt_reader.js?v=3"></script>
+<script src="viewer/cpi_chart.js?v=3"></script>
+<script src="viewer/source_replay.js?v=3"></script>
+<script src="viewer/replay.js?v=3"></script>
 </body>
 </html>
