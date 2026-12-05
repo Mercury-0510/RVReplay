@@ -1,6 +1,6 @@
 'use strict';
 
-function createCpiChart(section, onSeek) {
+function createCpiChart(section, onSeek, privilege) {
     const input = section.querySelector('#cpi-window');
     const auto = section.querySelector('#cpi-auto');
     const canvas = section.querySelector('#cpi-plot');
@@ -90,6 +90,10 @@ function createCpiChart(section, onSeek) {
         const retired = cycle > windowSize ? retiredInWindow(cycle) : 0;
         activeValue = retired > 0 ? windowSize / retired : NaN;
         output.textContent = Number.isFinite(activeValue) ? activeValue.toFixed(2) : '—';
+        const mode = privilege[trace.privilegeAt(cycle)] ?? '';
+        if (output.dataset.privilege !== mode) {
+            output.dataset.privilege = point.dataset.privilege = mode;
+        }
         if (cycle <= windowSize) {
             sample.textContent = '窗口未满';
         } else {
@@ -145,6 +149,28 @@ function createCpiChart(section, onSeek) {
         context.lineCap = 'round';
         context.stroke(line);
         context.fill(dots);
+    }
+
+    function seriesColor(style, budget) {
+        const fallback = style.getPropertyValue('--muted');
+        const colors = Object.fromEntries(Object.entries(privilege).map(([code, name]) =>
+            [code, style.getPropertyValue('--privilege-' + name.toLowerCase())]));
+        const intervals = Math.min(viewCount, budget) - 1;
+        let color = colors[trace.privilegeAt(viewStart)] ?? fallback;
+        let gradient;
+        // Resolve at most one privilege sample per plotted pixel on an overview.
+        // Hard stops halfway between samples preserve the curve shape and mark mode changes.
+        for (let i = 1; i <= intervals; i += 1) {
+            const cycle = viewStart + Math.round(i * (viewCount - 1) / intervals);
+            const next = colors[trace.privilegeAt(cycle)] ?? fallback;
+            if (color === next) continue;
+            gradient ??= context.createLinearGradient(plot.left, 0, plot.right, 0);
+            const offset = (i - 0.5) / intervals;
+            gradient.addColorStop(offset, color);
+            gradient.addColorStop(offset, next);
+            color = next;
+        }
+        return gradient ?? color;
     }
 
     function verticalTicks(points) {
@@ -311,7 +337,8 @@ function createCpiChart(section, onSeek) {
         const budget = Math.max(128, Math.min(width, 1600));
         const preview = viewCount > budget;
         canvas.title = preview ? '概览使用分段采样，放大可查看逐拍 CPI。' + plotTitle : plotTitle;
-        canvas.setAttribute('aria-label', preview ? 'CPI 采样概览，放大可查看逐拍 CPI' : '按周期显示窗口 CPI 的折线图');
+        canvas.setAttribute('aria-label', preview ? '按特权级着色的 CPI 采样概览，放大可查看逐拍 CPI' :
+            '按特权级着色的逐拍窗口 CPI 折线图');
         if (!viewCount) {
             plot = null;
             context.fillStyle = muted;
@@ -364,7 +391,7 @@ function createCpiChart(section, onSeek) {
         context.fillText(tickLabel.format(lastCycle) + ' 拍', xAt(lastCycle), labelY);
 
         if (ticks.length) {
-            context.strokeStyle = context.fillStyle = style.getPropertyValue('--accent');
+            context.strokeStyle = context.fillStyle = seriesColor(style, budget);
             drawSeries(points);
         } else {
             context.textAlign = 'center';
@@ -508,6 +535,8 @@ function createCpiChart(section, onSeek) {
         updateNavigator();
         if (auto) auto.disabled = true;
         output.textContent = '—';
+        delete output.dataset.privilege;
+        delete point.dataset.privilege;
         sample.textContent = sample.title = '';
         canvas.removeAttribute('data-dragging');
         canvas.removeAttribute('data-zoomed');
@@ -588,7 +617,9 @@ function createCpiChart(section, onSeek) {
             if (hover.hidden) return;
             const cycle = viewStart + Math.round(fraction * (viewCount - 1));
             const value = valueAt(cycle);
-            hover.textContent = cycle + ' 拍 · CPI ' + (Number.isFinite(value) ? value.toFixed(2) : '—');
+            const mode = privilege[trace.privilegeAt(cycle)];
+            hover.textContent = cycle + ' 拍 · CPI ' + (Number.isFinite(value) ? value.toFixed(2) : '—') +
+                ' · ' + (mode ? mode + ' 模式' : '特权级未知');
             hover.style.left = clamp(xAt(cycle), plot.left + hover.offsetWidth / 2, plot.right - hover.offsetWidth / 2) + 'px';
             return;
         }

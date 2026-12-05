@@ -36,6 +36,11 @@
                         <h2 id="cpi-title" title="Cycles Per Instruction · 每条指令的平均周期数">CPI</h2>
                         <output id="cpi-value" class="cpi-value" for="cycle cpi-window" aria-live="off"></output>
                         <span id="cpi-sample" class="cpi-sample muted mono"></span>
+                        <div class="cpi-legend" role="group" aria-label="曲线颜色对应的特权级">
+                            <span data-privilege="U">U</span>
+                            <span data-privilege="S">S</span>
+                            <span data-privilege="M">M</span>
+                        </div>
                     </div>
                     <div class="cpi-window-controls">
                         <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
@@ -44,7 +49,7 @@
                     </div>
                 </div>
                 <div class="cpi-plot">
-                    <canvas id="cpi-plot" role="img" aria-label="按周期显示窗口 CPI 的折线图" title="点击跳转，拖动平移"></canvas>
+                    <canvas id="cpi-plot" role="img" aria-label="按特权级着色的窗口 CPI 折线图" title="点击跳转，拖动平移"></canvas>
                     <span id="cpi-pending" class="cpi-pending muted"></span>
                     <span id="cpi-cursor" class="cpi-cursor" aria-hidden="true" hidden></span>
                     <span id="cpi-point" class="cpi-point" aria-hidden="true" hidden></span>
@@ -71,7 +76,14 @@
                         <h2 id="program-title">汇编</h2>
                         <span id="program-source" class="muted"></span>
                     </div>
-                    <label class="follow"><input type="checkbox" id="follow" checked>自动跟随</label>
+                    <div class="group">
+                        <select id="program-group" aria-label="汇编地址空间">
+                            <option value="follow">跟随流水段</option>
+                            <option value="all">全部</option>
+                            <option value="image" hidden>导入镜像</option>
+                        </select>
+                        <label class="follow"><input type="checkbox" id="follow" checked>自动定位</label>
+                    </div>
                 </div>
                 <div id="program-scroll" class="program-scroll" role="region" aria-labelledby="program-title" tabindex="0">
                     <div class="program-head" aria-hidden="true"><span>阶段</span><span>地址</span><span>指令</span></div>
