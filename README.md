@@ -4,6 +4,8 @@
 
 ![RVReplay 逐拍回放录屏预览](docs/pic/cpu-trace-preview.gif)
 
+点击「加载 Donut 示例」可一键导入轨迹、镜像和源码包，跳到第 `158` 拍查看源码回放。 [在线回放器](https://mercury-0510.github.io/riscv-sim/)
+
 ## 源码、汇编与周期如何连在一起
 
 ```mermaid
