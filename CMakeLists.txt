@@ -22,12 +22,12 @@ function(configure_sim_target target)
 endfunction()
 
 add_library(sim_memory STATIC
-    src/riscvsim/system/memory.c
-    src/riscvsim/system/uart.c
-    src/riscvsim/system/timer.c
-    src/riscvsim/system/plic.c
-    src/riscvsim/system/virtio.c
-    src/riscvsim/system/loader.c
+    src/system/memory.c
+    src/system/uart.c
+    src/system/timer.c
+    src/system/plic.c
+    src/system/virtio.c
+    src/system/loader.c
 )
 configure_sim_target(sim_memory)
 
@@ -35,33 +35,33 @@ configure_sim_target(sim_memory)
 option(ENABLE_TRACE "Compile per-cycle trace support" ON)
 
 add_library(riscv_core STATIC
-    src/riscvsim/core/core.c
-    src/riscvsim/core/branch_predictor.c
-    src/riscvsim/core/fetch.c
-    src/riscvsim/core/memory.c
-    src/riscvsim/core/mmu.c
-    src/riscvsim/core/commit.c
-    src/riscvsim/core/atomic.c
-    src/riscvsim/core/decode.c
-    src/riscvsim/core/execute.c
-    src/riscvsim/core/csr.c
+    src/core/core.c
+    src/core/branch_predictor.c
+    src/core/fetch.c
+    src/core/memory.c
+    src/core/mmu.c
+    src/core/commit.c
+    src/core/atomic.c
+    src/core/decode.c
+    src/core/execute.c
+    src/core/csr.c
 )
 if(ENABLE_TRACE)
     find_package(ZLIB REQUIRED)
-    target_sources(riscv_core PRIVATE src/riscvsim/utils/trace.c)
+    target_sources(riscv_core PRIVATE src/utils/trace.c)
     target_link_libraries(riscv_core PRIVATE ZLIB::ZLIB)
 endif()
-target_include_directories(riscv_core PUBLIC src/riscvsim)
+target_include_directories(riscv_core PUBLIC src)
 # 必须用 $<BOOL:> 把 ON/OFF 转成 1/0：直接写 ${ENABLE_TRACE} 会得到
 # -DENABLE_TRACE=ON，而 #if 里的 ON 不是宏、求值为 0，会把功能静默关掉。
 target_compile_definitions(riscv_core PUBLIC ENABLE_TRACE=$<BOOL:${ENABLE_TRACE}>)
 configure_sim_target(riscv_core)
 
-add_library(sim_machine STATIC src/riscvsim/system/machine.c)
+add_library(sim_machine STATIC src/system/machine.c)
 target_link_libraries(sim_machine PUBLIC riscv_core sim_memory)
 configure_sim_target(sim_machine)
 
-add_executable(simulator src/riscvsim/main.c src/riscvsim/cli.c)
+add_executable(simulator src/main.c src/cli.c)
 target_link_libraries(simulator PRIVATE sim_machine)
 configure_sim_target(simulator)
 
@@ -84,8 +84,8 @@ endif()
 find_program(CLANG_FORMAT_EXECUTABLE NAMES clang-format)
 if(CLANG_FORMAT_EXECUTABLE)
     file(GLOB_RECURSE FORMAT_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/riscvsim/*.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/riscvsim/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.h")
     add_custom_target(fmt

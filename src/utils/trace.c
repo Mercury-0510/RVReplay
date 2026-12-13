@@ -55,7 +55,8 @@ TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction
     TraceWriter *trace = malloc(sizeof(*trace));
     if (!trace) return NULL;
     errno = 0;
-    trace->file = gzopen(path, "wb9");
+    /* Use fast gzip compression to reduce per-cycle recording overhead. */
+    trace->file = gzopen(path, "wb1");
     if (!trace->file)
     {
         const int error = errno;

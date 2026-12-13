@@ -236,9 +236,9 @@ RVT2 按块分列编码并经 gzip 压缩。浏览器顺序读取，首批周期
 
 | 路径                         | 作用                          |
 | ---------------------------- | ----------------------------- |
-| `src/riscvsim/core/`         | 流水线、分支预测、CSR 和 MMU  |
-| `src/riscvsim/system/`       | 镜像装载、内存总线和外设      |
-| `src/riscvsim/utils/trace.c` | RVT 采集与编码                |
+| `src/core/`                  | 流水线、分支预测、CSR 和 MMU  |
+| `src/system/`                | 镜像装载、内存总线和外设      |
+| `src/utils/trace.c`          | RVT 采集与编码                |
 | `tools/lib/riscv_disasm.js`  | 浏览器与命令行共用的指令表    |
 | `tools/viewer/`              | RVT 索引、源码回放和 CPI 图表 |
 
