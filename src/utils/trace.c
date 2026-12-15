@@ -5,16 +5,33 @@
 #include "../core/cpu_state.h"
 #include "../core/csr.h"
 #include <errno.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* 支持 C11 线程的平台异步写出；其他系统（如 Windows/macOS）同步单线程写出。 */
+#ifndef RISCV_TRACE_ASYNC
+#if !defined(_WIN32) && defined(__has_include)
+#if __has_include(<threads.h>) && __has_include(<stdatomic.h>)
+#define RISCV_TRACE_ASYNC 1
+#else
+#define RISCV_TRACE_ASYNC 0
+#endif
+#else
+#define RISCV_TRACE_ASYNC 0
+#endif
+#endif
+
+#if RISCV_TRACE_ASYNC
+#include <stdatomic.h>
 #include <threads.h>
 
 enum { TRACE_BUFFERS = 2 };
+#endif
 
 struct TraceWriter
 {
     gzFile file;
+#if RISCV_TRACE_ASYNC
     atomic_int failed;
     mtx_t mutex;
     cnd_t ready;
@@ -24,13 +41,24 @@ struct TraceWriter
     unsigned count;
     int closing;
     TraceBuffer buffers[TRACE_BUFFERS];
+#else
+    int failed;
+    unsigned count;
+    TraceBuffer buffer;
+#endif
 };
 
+#if RISCV_TRACE_ASYNC
 static int trace_writer_main(void *argument);
+#endif
 
 static void trace_mark_failed(TraceWriter *trace)
 {
+#if RISCV_TRACE_ASYNC
     atomic_store_explicit(&trace->failed, 1, memory_order_release);
+#else
+    trace->failed = 1;
+#endif
 }
 
 TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction)
@@ -47,14 +75,20 @@ TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction
         errno = error ? error : ENOMEM;
         return NULL;
     }
+#if RISCV_TRACE_ASYNC
     atomic_init(&trace->failed, 0);
     trace->produced = trace->consumed = trace->count = 0;
     trace->closing = 0;
+#else
+    trace->failed = 0;
+    trace->count = 0;
+#endif
     (void)gzbuffer(trace->file, 65536);
     const uint8_t header[RVT2_HEADER_SIZE] = {'R', 'V', 'T', '2', RISCV_XLEN, (uint8_t)branch_prediction};
     if (trace_write_bytes(trace->file, header, sizeof(header)))
         trace_mark_failed(trace);
 
+#if RISCV_TRACE_ASYNC
     if (mtx_init(&trace->mutex, mtx_plain) != thrd_success)
         goto fail_sync;
     if (cnd_init(&trace->ready) != thrd_success)
@@ -63,8 +97,10 @@ TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction
         goto fail_free_slots;
     if (thrd_create(&trace->thread, trace_writer_main, trace) != thrd_success)
         goto fail_thread;
+#endif
     return trace;
 
+#if RISCV_TRACE_ASYNC
 fail_thread:
     cnd_destroy(&trace->free_slots);
 fail_free_slots:
@@ -76,13 +112,19 @@ fail_sync:
     free(trace);
     errno = ENOMEM;
     return NULL;
+#endif
 }
 
 int trace_failed(const TraceWriter *trace)
 {
+#if RISCV_TRACE_ASYNC
     return trace && atomic_load_explicit(&trace->failed, memory_order_acquire);
+#else
+    return trace && trace->failed;
+#endif
 }
 
+#if RISCV_TRACE_ASYNC
 static int trace_writer_main(void *argument)
 {
     TraceWriter *trace = argument;
@@ -128,10 +170,12 @@ static int trace_writer_main(void *argument)
     }
     return failed;
 }
+#endif
 
 int trace_close(TraceWriter *trace)
 {
     if (!trace) return 0;
+#if RISCV_TRACE_ASYNC
     mtx_lock(&trace->mutex);
     if (trace->count && !atomic_load_explicit(&trace->failed, memory_order_acquire))
     {
@@ -152,6 +196,24 @@ int trace_close(TraceWriter *trace)
     cnd_destroy(&trace->ready);
     cnd_destroy(&trace->free_slots);
     failed = failed || atomic_load_explicit(&trace->failed, memory_order_acquire);
+#else
+    int failed = trace->failed;
+    if (trace->count && !failed)
+    {
+        trace->buffer.count = trace->count;
+        trace->count = 0;
+        if (trace_encode_block(trace->file, &trace->buffer))
+            failed = trace->failed = 1;
+    }
+    if (!failed)
+    {
+        const uint8_t end[RVT2_END_MARKER_SIZE] = {0, 0};
+        if (trace_write_bytes(trace->file, end, sizeof(end)))
+            failed = trace->failed = 1;
+    }
+    if (gzclose(trace->file) != Z_OK)
+        failed = trace->failed = 1;
+#endif
     free(trace);
     return failed;
 }
@@ -298,6 +360,7 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
                  PipelineFlush flush, int interrupt, unsigned irq_priv)
 {
     TraceWriter *trace = core->trace;
+#if RISCV_TRACE_ASYNC
     if (atomic_load_explicit(&trace->failed, memory_order_acquire)) return;
     if (trace->count == 0)
     {
@@ -307,6 +370,10 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
         mtx_unlock(&trace->mutex);
     }
     TraceBuffer *buffer = &trace->buffers[trace->produced % TRACE_BUFFERS];
+#else
+    if (trace->failed) return;
+    TraceBuffer *buffer = &trace->buffer;
+#endif
     uint64_t *out = buffer->frames[trace->count++];
     memset(out, 0, sizeof(buffer->frames[0]));
 
@@ -346,11 +413,18 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
     capture_control(out, core->simcpu);
     if (trace->count == BLOCK_CYCLES)
     {
+#if RISCV_TRACE_ASYNC
         mtx_lock(&trace->mutex);
         buffer->count = trace->count;
         trace->count = 0;
         trace->produced++;
         cnd_signal(&trace->ready);
         mtx_unlock(&trace->mutex);
+#else
+        buffer->count = trace->count;
+        trace->count = 0;
+        if (trace_encode_block(trace->file, buffer))
+            trace->failed = 1;
+#endif
     }
 }

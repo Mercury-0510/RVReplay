@@ -172,6 +172,13 @@ python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 | `tools/lib/riscv_disasm.js` | 浏览器与命令行共用的指令表 |
 | `tools/viewer/` | RVT 索引、源码回放和 CPI 图表 |
 
+## 兼容性
+
+- **平台**：面向 Linux（POSIX），未完整适配 Windows；除轨迹写出外的系统层（UART、VirtIO、信号等）仍依赖 POSIX。轨迹写在支持 C11 `<threads.h>` 的平台（如 glibc 2.28+）异步执行，Windows、macOS 等自动回退为单线程同步写出（未实测）。
+- **编译**：CMake 3.20+，GCC 或 Clang，严格 C11（`-std=c11 -Wall -Wextra -Werror`）。RV32/RV64 均支持并通过测试；`ENABLE_TRACE=ON` 需要 zlib 开发库，`OFF` 不需要。
+- **工具**：源码回放需要 Python 3.6+ 与支持 RISC-V 的 GNU `addr2line`；准备 xv6 源码需要 Git 和网络；Node 测试需要 Node 18+；回放页需要支持 ES2020 的现代浏览器。
+- **镜像**：小端 ELF（可含 DWARF）或裸二进制；主机端序已做非小端兜底（未实测）。
+
 ## 测试
 
 ```bash
