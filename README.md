@@ -25,6 +25,8 @@ cmake --build build -j4
 ```bash
 ./build/simulator programs/testcode/prebuilt/rv64/riscv_tests.elf \
   --stop-pc test_done
+```
+```bash
 ./build/simulator programs/testcode/prebuilt/rv64/donut.elf \
   --max-cycles 400000000
 ```
@@ -78,7 +80,9 @@ mkdir -p out/traces
   --trace out/traces/xv6-main.rvt
 ```
 
-应得到 `clock=113 retired=81 status=complete`。`--stop-pc main` 在入口指令于 WB 退休时停机。改用 `--max-cycles N` 时，达到上限状态为 `timeout`；生成的 RVT 仍可导入，也可用 `gzip -t` 检查压缩流。
+应得到 `clock=113 retired=81 status=complete`。  
+`--stop-pc main` 在入口指令于 WB 退休时停机。**可改用 `--max-cycles N` 来录制指定 N 个周期的 CPU 行为，达到上限状态为 `timeout`。**  
+生成的 RVT 仍可导入回放器查看，也可用 `gzip -t` 检查压缩流。
 
 **3. 在浏览器查看**
 
