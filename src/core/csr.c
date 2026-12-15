@@ -149,7 +149,7 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
     case CSR_MIDELEG:
         cpu->csr[addr] = value & S_INTERRUPT_BITS;
         return;
-    case CSR_SATP:
+    case CSR_SATP: {
 #if RISCV_XLEN == 64
         /* WARL: Bare and Sv39 only; unsupported MODE leaves the entire CSR unchanged.
          * ASIDLEN=0, so ASID reads zero. Bare always normalizes to zero. */
@@ -165,6 +165,7 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
         cpu->csr[addr] = 0; /* No Sv32 implementation. */
 #endif
         return;
+    }
     case CSR_MIP:
         cpu->csr[addr] = value & S_INTERRUPT_BITS;
         return;
