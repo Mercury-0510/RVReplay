@@ -60,7 +60,7 @@ static uint64_t machine_time(void *opaque)
 static void machine_dma_written(void *opaque)
 {
     /* Conservative allowed LR/SC failure: any device write clears the reservation. */
-    ((SimMachine *)opaque)->cpu.reservation_valid = 0;
+    ((SimMachine *)opaque)->cpu.reservation_valid = false;
 }
 
 void sim_machine_init(SimMachine *machine, SimMemory *memory, const SimMachineSetup *setup)

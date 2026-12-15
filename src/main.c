@@ -125,7 +125,7 @@ static int run_program(const CliConfig *cfg, const Image *image, CoreConfig conf
     SimMachineResult result = SIM_MACHINE_TIMEOUT;
     for (uint64_t remaining = cfg->cycles; remaining && !stop_signal;)
     {
-        uint64_t limit = cfg->throttle ? 1 : 100000;
+        uint64_t limit = cfg->throttle ? 1 : CLI_RUN_BATCH_CYCLES;
         uint64_t batch = remaining < limit ? remaining : limit;
         result = sim_machine_run(&machine, batch);
         remaining -= batch;
@@ -189,8 +189,8 @@ int main(int argc, char **argv)
         status = resolve_stop(&cfg, &image, &config);
     if (!status && cfg.disk && sim_virtio_open(&memory.disk, cfg.disk, cfg.disk_readonly))
     {
-        fprintf(stderr, "cannot open disk: %s (need an existing regular, nonempty 512-byte image)\n",
-                cfg.disk);
+        fprintf(stderr, "cannot open disk: %s (need an existing regular, nonempty %u-byte image)\n",
+                cfg.disk, (unsigned)VIRTIO_SECTOR_SIZE);
         status = STATUS_CONFIG;
     }
     if (!status)

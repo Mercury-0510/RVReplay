@@ -153,9 +153,10 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
 #if RISCV_XLEN == 64
         /* WARL: Bare and Sv39 only; unsupported MODE leaves the entire CSR unchanged.
          * ASIDLEN=0, so ASID reads zero. Bare always normalizes to zero. */
-        if ((value >> 60) == 0)
+        const uint64_t mode = value & SATP_MODE_MASK;
+        if (mode == SATP_MODE_BARE)
             cpu->csr[addr] = 0;
-        else if ((value >> 60) == 8)
+        else if (mode == SATP_MODE_SV39)
             cpu->csr[addr] = SATP_MODE_SV39 | (value & SATP_PPN_MASK);
         else
             return;
@@ -183,14 +184,14 @@ void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value)
         if (addr >= CSR_PMPCFG0 && addr <= CSR_PMPCFG3)
         {
             uint64_t masked = 0;
-            for (unsigned i = 0; i < 8; ++i)
-                masked |= (uint64_t)((value >> (i * 8)) & 0x1fu) << (i * 8);
+            for (unsigned i = 0; i < PMP_ENTRIES_PER_CFG; ++i)
+                masked |= (uint64_t)((value >> (i * 8)) & PMP_CFG_WRITABLE_MASK) << (i * 8);
             if (cpu->csr[addr] != masked)
                 mmu_flush_tlb(cpu);
             cpu->csr[addr] = masked;
             return;
         }
-        if (addr >= CSR_PMPADDR0 && addr <= CSR_PMPADDR15)
+        if (addr >= CSR_PMPADDR0 && addr <= CSR_PMPADDR0 + PMP_ENTRY_COUNT - 1u)
         {
             value &= PMPADDR_MASK;
             if (cpu->csr[addr] != value)

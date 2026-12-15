@@ -17,7 +17,7 @@ typedef struct RISCVSIMCPUState
     uint64_t csr[4096]; /* CSR 地址为 12 位，寄存器值为 XLEN 位。 */
     uint32_t priv;
     uint64_t instret;
-    uint64_t time; /* Device time, sampled before each cycle; independent of cycle CSR. */
+    uint64_t time; /* Device time, sampled at cycle start and after MMIO commits. */
     uint64_t interrupt_lines; /* Hardware pending bits, separate from writable mip state. */
 #if RISCV_XLEN == 64
     uint64_t tlb_generation;

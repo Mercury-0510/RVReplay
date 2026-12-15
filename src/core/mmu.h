@@ -4,7 +4,10 @@
 #include "core.h"
 #include "cpu_state.h"
 
-#define SATP_MODE_SV39 (UINT64_C(8) << 60)
+#define SATP_MODE_SHIFT 60
+#define SATP_MODE_MASK (UINT64_C(0xf) << SATP_MODE_SHIFT)
+#define SATP_MODE_BARE UINT64_C(0)
+#define SATP_MODE_SV39 (UINT64_C(8) << SATP_MODE_SHIFT)
 #define SATP_PPN_MASK ((UINT64_C(1) << 44) - 1)
 
 typedef enum MmuAccess

@@ -11,6 +11,8 @@ const sourceButton = byId('open-source');
 const userSourceInput = byId('user-source-files');
 const userSourceButton = byId('open-user-source');
 const importStatus = byId('import-status');
+const loadProgress = byId('load-progress');
+const loadProgressBar = byId('load-progress-bar');
 const pipeline = byId('pipeline');
 const registers = byId('registers');
 const cycleControl = byId('cycle');
@@ -920,6 +922,31 @@ function seek(target) {
     updateTraceStatus();
 }
 
+function showLoadProgress({indeterminate = false, value = 0} = {}) {
+    if (!loadProgress) return;
+    loadProgress.hidden = false;
+    loadProgress.dataset.indeterminate = indeterminate ? 'true' : 'false';
+    if (indeterminate) {
+        loadProgress.removeAttribute('aria-valuenow');
+        loadProgress.removeAttribute('aria-valuetext');
+        loadProgressBar.style.width = '';
+        return;
+    }
+    const percent = Math.max(0, Math.min(100, value));
+    loadProgress.setAttribute('aria-valuenow', String(Math.round(percent)));
+    loadProgress.setAttribute('aria-valuetext', Math.round(percent) + '%');
+    loadProgressBar.style.width = percent + '%';
+}
+
+function hideLoadProgress() {
+    if (!loadProgress) return;
+    loadProgress.hidden = true;
+    delete loadProgress.dataset.indeterminate;
+    loadProgress.removeAttribute('aria-valuenow');
+    loadProgress.removeAttribute('aria-valuetext');
+    loadProgressBar.style.width = '';
+}
+
 function updateTraceStatus() {
     if (!trace || importController || importStatus.dataset.error === 'true') return;
     const count = trace.cycleCount.toLocaleString('zh-CN') + ' 拍';
@@ -948,6 +975,11 @@ async function readCycle(target) {
         if (snapshot.frame.cycle !== at) snapshot = readSnapshot(source, at);
         cycle = at;
         showCycle();
+        if (playing && traceComplete) {
+            const ahead = at + 512;
+            if (ahead <= source.cycleCount && !source.isPrepared(ahead))
+                void source.prepare(ahead).catch(() => {});
+        }
         return true;
     } catch (error) {
         if (request?.signal.aborted || source !== trace) return false;
@@ -1219,6 +1251,7 @@ async function finishTrace(source) {
         if (trace !== source) return;
         traceComplete = true;
         progressTrace(source);
+        showLoadProgress({indeterminate: true});
         byId('cpi-pending').textContent = '正在生成 CPI 概览';
         const controller = new AbortController();
         overviewController = controller;
@@ -1233,6 +1266,8 @@ async function finishTrace(source) {
         byId('cpi-pending').textContent = 'CPI 概览未能生成';
         progressTrace(source);
         reportTraceError(error);
+    } finally {
+        if (trace === source) hideLoadProgress();
     }
 }
 
@@ -1246,8 +1281,13 @@ async function fetchExample(signal) {
     const [traceResponse, imageResponse, sourceResponse] = await Promise.all([
         download('donut.rvt'), download('donut.elf'), download('donut.rvs')
     ]);
+    const traceLength = Number(traceResponse.headers.get('content-length'));
     return {
-        traceFile: {name: 'donut.rvt', stream: () => traceResponse.body},
+        traceFile: {
+            name: 'donut.rvt',
+            stream: () => traceResponse.body,
+            size: Number.isFinite(traceLength) && traceLength > 0 ? traceLength : undefined
+        },
         imageFile: new File([await imageResponse.blob()], 'donut.elf'),
         sourceFile: await sourceResponse.blob()
     };
@@ -1291,6 +1331,7 @@ async function importFiles(input) {
     if (isTrace) imageButton.disabled = sourceButton.disabled = userSourceButton.disabled = true;
     importStatus.dataset.error = 'false';
     importStatus.textContent = (example ? '正在加载 ' : '正在读取 ') + name;
+    showLoadProgress({indeterminate: true});
     let opened;
     try {
         const {traceFile, imageFile, sourceFile} = example ? await fetchExample(signal) : {
@@ -1300,10 +1341,20 @@ async function importFiles(input) {
         };
         if (traceFile) {
             let lastProgress = 0;
+            let lastProgressBar = 0;
+            const totalBytes = Number.isFinite(traceFile.size) && traceFile.size > 0 ?
+                traceFile.size : 0;
             opened = await readRvtTrace(traceFile, {
                 signal,
-                onProgress() {
+                onProgress(cycles, loadedBytes) {
                     const now = performance.now();
+                    if (typeof loadedBytes === 'number' && now - lastProgressBar >= 80) {
+                        lastProgressBar = now;
+                        if (totalBytes)
+                            showLoadProgress({value: Math.min(99, loadedBytes * 100 / totalBytes)});
+                        else
+                            showLoadProgress({indeterminate: true});
+                    }
                     if (opened && !signal.aborted &&
                         (now - lastProgress >= 200 || (playing && timer === null && !cycleRequest))) {
                         lastProgress = now;
@@ -1368,6 +1419,7 @@ async function importFiles(input) {
         if (input) input.value = '';
     } finally {
         if (opened && opened !== trace) void opened.close();
+        if (!opened || opened !== trace) hideLoadProgress();
         if (importController === controller) {
             exampleButton?.removeAttribute('disabled');
             imageButton.disabled = sourceButton.disabled = userSourceButton.disabled = !trace;

@@ -21,12 +21,37 @@ enum
 
 enum
 {
-    CSR_START = STAGES + 5 * ST_FIELDS,
+    TRACE_STAGE_COUNT = 5,
+    STAGE_IF = STAGES,
+    STAGE_ID = STAGE_IF + ST_FIELDS,
+    STAGE_EX = STAGE_ID + ST_FIELDS,
+    STAGE_MEM = STAGE_EX + ST_FIELDS,
+    STAGE_WB = STAGE_MEM + ST_FIELDS,
+    CSR_START = STAGE_WB + ST_FIELDS,
     CSR_COUNT = 21,
     EX_PREDICTED_PC = CSR_START + CSR_COUNT,
     EX_ACTUAL_PC,
     FRAME_FIELDS,
-    BLOCK_CYCLES = 4096
+    BLOCK_CYCLES = 4096,
+    RVT2_HEADER_SIZE = 6,
+    RVT2_END_MARKER_SIZE = 2
+};
+
+/* RVT2 redirect and stall encodings stored in FLAGS. */
+enum TraceRedirect
+{
+    TRACE_REDIRECT_NONE = 0,
+    TRACE_REDIRECT_EX = 1,
+    TRACE_REDIRECT_CONTROL = 2
+};
+
+enum TraceStall
+{
+    TRACE_STALL_NONE = 0,
+    TRACE_STALL_ID = 1,
+    TRACE_STALL_EX = 2,
+    TRACE_STALL_MEM = 3,
+    TRACE_STALL_IRQ = 4
 };
 
 enum StageState { ADVANCE = 1, WAITING, HELD, FLUSHED, RETIRED, TRAP };

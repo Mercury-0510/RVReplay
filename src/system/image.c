@@ -1,5 +1,6 @@
 #include "image.h"
 #include "loader.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,21 @@ static int read_image_bytes(const char *path, Image *image)
     return 0;
 }
 
+static void report_memory_init_failure(void)
+{
+    fputs("cannot initialize memory (check alignment, address range and device overlap)\n",
+          stderr);
+}
+
+static void report_ram_limit(const char *subject, uint64_t max_ram_size)
+{
+    if (max_ram_size % (1024u * 1024u) == 0)
+        fprintf(stderr, "%s than the %" PRIu64 " MiB limit\n",
+                subject, max_ram_size / (1024u * 1024u));
+    else
+        fprintf(stderr, "%s than the %" PRIu64 "-byte limit\n", subject, max_ram_size);
+}
+
 static int load_raw(const ImageOptions *options, Image *image, SimMemory *memory)
 {
     if (image->size % 4)
@@ -69,8 +85,7 @@ static int load_raw(const ImageOptions *options, Image *image, SimMemory *memory
     }
     if (sim_memory_init(memory, options->load_base, (size_t)size))
     {
-        fputs("cannot initialize memory (check alignment, address range and device overlap)\n",
-              stderr);
+        report_memory_init_failure();
         return -1;
     }
     memcpy(memory->ram, image->bytes, image->size);
@@ -105,16 +120,20 @@ static int load_elf(const ImageOptions *options, Image *image, SimMemory *memory
         fprintf(stderr, "%s\n", why);
         return -1;
     }
+    if (options->ram_size > options->max_ram_size)
+    {
+        report_ram_limit("requested RAM size exceeds", options->max_ram_size);
+        return -1;
+    }
     uint64_t size = elf_ram_size(options, &elf);
     if (size > options->max_ram_size)
     {
-        fputs("ELF segments need more RAM than the 256 MiB limit\n", stderr);
+        report_ram_limit("ELF segments need more RAM", options->max_ram_size);
         return -1;
     }
     if (sim_memory_init(memory, elf.ram_base, (size_t)size))
     {
-        fputs("cannot initialize memory (check alignment, address range and device overlap)\n",
-              stderr);
+        report_memory_init_failure();
         return -1;
     }
     if (elf_load_segments(&elf, image->bytes, image->size, memory, &why))

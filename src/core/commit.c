@@ -25,7 +25,7 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     cpu->trap_value = tval;
     if (!vector)
     {
-        cpu->trapped = core->halted = 1;
+        cpu->trapped = core->halted = true;
         return 1;
     }
 
@@ -52,7 +52,7 @@ int in_core_enter_trap(INCore *core, uint64_t cause, uint64_t pc, uint64_t tval)
     core->fetch_pc = vector & ~MTVEC_MODE_MASK;
     if ((cause & RV_SIGN) && (vector & MTVEC_MODE_MASK) == 1)
         core->fetch_pc = rv_word(core->fetch_pc + 4 * (cause & ~RV_SIGN));
-    core->fetch_done = 0;
+    core->fetch_done = false;
     return 1;
 }
 

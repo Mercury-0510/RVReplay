@@ -97,26 +97,29 @@ void in_core_decode(INCore *core)
         l->imm = rv_i_imm(i);
 
         if (f3 == 1)
-            legal = RISCV_XLEN == 64 ? (f7 >> 1) == 0 : f7 == 0;
+            legal = RISCV_XLEN == 64 ? insn_shift_funct6(i) == 0 : f7 == 0;
         if (f3 == 5)
-            legal = RISCV_XLEN == 64 ? (f7 >> 1) == 0 || (f7 >> 1) == 0x10 : f7 == 0 || f7 == 0x20;
+            legal = RISCV_XLEN == 64 ? insn_shift_funct6(i) == 0 ||
+                                       insn_shift_funct6(i) == FUNCT7_SHIFT_ALT
+                                     : f7 == 0 || f7 == FUNCT7_ALT;
         break;
     case OPCODE_OP:
         use1 = use2 = l->writes_rd = 1;
 
-        legal = f7 == 0 || f7 == 1 || (f7 == 0x20 && (f3 == 0 || f3 == 5));
+        legal = f7 == 0 || f7 == FUNCT7_MULDIV ||
+                (f7 == FUNCT7_ALT && (f3 == 0 || f3 == 5));
         break;
     case OPCODE_OP_IMM_32:
         use1 = l->writes_rd = 1;
         l->imm = rv_i_imm(i);
         legal = RISCV_XLEN == 64 && (f3 == 0 || (f3 == 1 && f7 == 0) ||
-                (f3 == 5 && (f7 == 0 || f7 == 0x20)));
+                (f3 == 5 && (f7 == 0 || f7 == FUNCT7_ALT)));
         break;
     case OPCODE_OP_32:
         use1 = use2 = l->writes_rd = 1;
         legal = RISCV_XLEN == 64 && ((f7 == 0 && (f3 == 0 || f3 == 1 || f3 == 5)) ||
-                (f7 == 0x20 && (f3 == 0 || f3 == 5)) ||
-                (f7 == 1 && (f3 == 0 || f3 >= 4)));
+                (f7 == FUNCT7_ALT && (f3 == 0 || f3 == 5)) ||
+                (f7 == FUNCT7_MULDIV && (f3 == 0 || f3 >= 4)));
         break;
     case OPCODE_AMO:
         use1 = use2 = l->writes_rd = 1;

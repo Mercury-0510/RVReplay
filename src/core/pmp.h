@@ -14,6 +14,10 @@ struct RISCVSIMCPUState;
 #define CSR_PMPADDR0   0x3b0u
 #define CSR_PMPADDR15  0x3bfu
 #define PMPADDR_MASK (RV_MASK >> 2)
+#define PMP_ENTRY_COUNT 16u
+#define PMP_ENTRIES_PER_CFG 8u
+#define PMP_CFG_BYTE_MASK 0xffu
+#define PMP_CFG_WRITABLE_MASK 0x1fu
 
 /* PMP configuration byte: permission bits and address-matching mode. */
 #define PMP_R (1u << 0)

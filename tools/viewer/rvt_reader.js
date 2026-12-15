@@ -112,6 +112,24 @@ function rvtHasInstruction(words, pc, insn) {
     return seen === insn || seen instanceof Set && seen.has(insn);
 }
 
+function rvtYieldToHost() {
+    const scheduler = globalThis.scheduler;
+    if (scheduler && typeof scheduler.yield === 'function')
+        return scheduler.yield();
+    if (typeof MessageChannel === 'function') {
+        return new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+                channel.port1.close();
+                channel.port2.close();
+                resolve();
+            };
+            channel.port2.postMessage(null);
+        });
+    }
+    return new Promise(resolve => setTimeout(resolve, 0));
+}
+
 async function readRvtTrace(file, {signal, onProgress} = {}) {
     const names = ['IF', 'ID', 'EX', 'MEM', 'WB'];
     const states = [null, 'advance', 'waiting', 'held', 'flushed', 'retired', 'trap'];
@@ -134,7 +152,10 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const blockSize = 4096;
     const blockHeaderSize = 2 + modeCount;
     const maxBlockSize = blockHeaderSize + blockSize * (exActualField + 1) * 10;
-    const pageLimit = 6 * 1024 * 1024;
+    const pageLimit = 1024 * 1024;
+    const pageCacheLimit = 32;
+    const blockCacheLimit = 8;
+    const frameCacheLimit = 16;
     const privilegeShift = 12;
     const eventField = 8;
     const writeField = 9;
@@ -160,6 +181,8 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     let reader;
     let cleanup;
     let cycleCount = 0;
+    let bytesRead = 0;
+    let byteProgress = false;
     let firstPc = 0n;
     let xlen;
     let branchPrediction = null;
@@ -183,7 +206,24 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     try {
         store = await createRvtPageStore({signal: lifetime.signal});
         lifetime.signal.throwIfAborted();
-        reader = file.stream().pipeThrough(new DecompressionStream('gzip'), {signal: lifetime.signal}).getReader();
+        let stream = file.stream();
+        if (onProgress && typeof TransformStream === 'function') {
+            byteProgress = true;
+            let lastReport = 0;
+            stream = stream.pipeThrough(new TransformStream({
+                transform(chunk, controller) {
+                    bytesRead += chunk.byteLength;
+                    const now = performance.now();
+                    if (now - lastReport >= 100) {
+                        lastReport = now;
+                        onProgress(cycleCount, bytesRead);
+                    }
+                    controller.enqueue(chunk);
+                },
+                flush() { onProgress(cycleCount, bytesRead); }
+            }));
+        }
+        reader = stream.pipeThrough(new DecompressionStream('gzip'), {signal: lifetime.signal}).getReader();
     } catch (error) {
         await close();
         throw error;
@@ -439,24 +479,21 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         let indexedCycles = 0;
         let pageId = 0;
         let pageSize = 0;
-        let parts = [];
+        let pageBlocks = 0;
+        let pageBuffer = null;
 
         async function publishPage() {
-            const page = new Uint8Array(pageSize);
-            let cursor = 0;
-            for (const part of parts) {
-                page.set(part, cursor);
-                cursor += part.length;
-            }
+            const page = pageBuffer.subarray(0, pageSize);
             await store.write(pageId, page);
             lifetime.signal.throwIfAborted();
             if (pageId === 0) pageCache.set(pageId, page);
             pageId += 1;
             pageSize = 0;
-            parts = [];
+            pageBlocks = 0;
+            pageBuffer = null;
             cycleCount = indexedCycles;
             if (pageId === 1) openFirstPage();
-            onProgress?.(cycleCount);
+            onProgress?.(cycleCount, byteProgress ? bytesRead : undefined);
         }
 
         let lastYield = performance.now();
@@ -490,7 +527,9 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
                 if (modeAt(bytes, base, field)) skipColumn(input, count);
             }
             const size = input.offset - base;
-            if (parts.length && pageSize + size > pageLimit) await publishPage();
+            if (pageSize && pageSize + size > pageLimit) await publishPage();
+            if (!pageBuffer || pageSize + size > pageBuffer.length)
+                pageBuffer = new Uint8Array(Math.max(pageSize + size, pageLimit));
             if (!blocks.length) {
                 const pcs = decodeColumn(bytes, base, block, 0, indexState.scratch[0]);
                 firstPc = wide(pcs[0], pcs[count]);
@@ -500,15 +539,16 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
             block.pageOffset = pageSize;
             blocks.push(block);
             indexedCycles += count;
-            parts.push(bytes.slice(base, input.offset));
+            pageBuffer.set(bytes.subarray(base, input.offset), pageSize);
             pageSize += size;
-            if (pageId === 0 || parts.length === 16) await publishPage();
-            if (performance.now() - lastYield >= 24) {
-                await new Promise(resolve => setTimeout(resolve, 0));
+            pageBlocks += 1;
+            if (pageId === 0 || pageBlocks === 16) await publishPage();
+            if (performance.now() - lastYield >= 32) {
+                await rvtYieldToHost();
                 lastYield = performance.now();
             }
         }
-        if (parts.length) await publishPage();
+        if (pageSize) await publishPage();
         if (!cycleCount) throw new Error('轨迹没有周期记录');
     }
 
@@ -597,12 +637,16 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         const entry = blockCache.get(block) ?? {
             block, columns: [], registers: block.registersBefore.slice(), registerThrough: -1
         };
-        return keepRecent(blockCache, block, entry, 2);
+        return keepRecent(blockCache, block, entry, blockCacheLimit);
     }
 
     function columnAt(entry, field) {
+        if (entry.columns[field]) return entry.columns[field];
         const {block} = entry;
-        return entry.columns[field] ??= decodeColumn(pageCache.get(block.pageId), block.pageOffset, block, field);
+        const page = pageCache.get(block.pageId);
+        if (modeAt(page, block.pageOffset, field) === 0)
+            return entry.zeroColumn ??= new Uint32Array(block.count * 2);
+        return entry.columns[field] = decodeColumn(page, block.pageOffset, block, field);
     }
 
     function branchStateAt(cycle) {
@@ -673,7 +717,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         lifetime.signal.throwIfAborted();
         const resident = pageCache.get(pageId);
         if (resident) {
-            keepRecent(pageCache, pageId, resident, 2);
+            keepRecent(pageCache, pageId, resident, pageCacheLimit);
             return;
         }
 
@@ -683,7 +727,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
             lifetime.signal.throwIfAborted();
             const page = pageCache.get(pageId) ?? await store.read(pageId);
             lifetime.signal.throwIfAborted();
-            keepRecent(pageCache, pageId, page, 2);
+            keepRecent(pageCache, pageId, page, pageCacheLimit);
             requestSignal?.throwIfAborted();
         });
         readQueue = read.catch(() => {});
@@ -794,7 +838,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
 
     function frameAt(cycle) {
         const cached = frameCache.get(cycle);
-        if (cached) return keepRecent(frameCache, cycle, cached, 4);
+        if (cached) return keepRecent(frameCache, cycle, cached, frameCacheLimit);
         const block = blockAt(cycle);
         const entry = blockEntry(block);
         const row = cycle - block.start;
@@ -851,7 +895,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         if ((flags & (ifFlow | exResolved)) || (event & wbBranch)) {
             frame.branch = readBranch(value, frame.next_pc, flags, event, stages);
         }
-        return keepRecent(frameCache, cycle, frame, 4);
+        return keepRecent(frameCache, cycle, frame, frameCacheLimit);
     }
 
     // Only used for source matching. Reuse the page store and skip blocks
@@ -910,8 +954,8 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
                 low = satp ? satp[row] : 0;
                 high = satp ? satp[row + count] : 0;
             }
-            if (performance.now() - lastYield >= 16) {
-                await new Promise(resolve => setTimeout(resolve, 0));
+            if (performance.now() - lastYield >= 24) {
+                await rvtYieldToHost();
                 lastYield = performance.now();
             }
         }

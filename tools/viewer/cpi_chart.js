@@ -3,6 +3,7 @@
 function createCpiChart(section, onSeek, privilege) {
     const input = section.querySelector('#cpi-window');
     const auto = section.querySelector('#cpi-auto');
+    const dividerButton = section.querySelector('#cpi-dividers');
     const canvas = section.querySelector('#cpi-plot');
     const output = section.querySelector('#cpi-value');
     const sample = section.querySelector('#cpi-sample');
@@ -40,6 +41,55 @@ function createCpiChart(section, onSeek, privilege) {
     let panDrag;
     let rangeDrag;
     let wheelZoom;
+    let showDividers = dividerButton?.getAttribute('aria-pressed') !== 'false';
+    let privilegeChangeCache;
+    let privilegeChangeCacheTrace;
+
+    function lowerBound(items, target) {
+        let lo = 0;
+        let hi = items.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (items[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    function cachedPrivilegeChanges() {
+        if (privilegeChangeCache && privilegeChangeCacheTrace === trace)
+            return privilegeChangeCache;
+        const cycles = [];
+        const modes = [];
+        trace?.forEachPrivilegeChange((cycle, mode) => {
+            cycles.push(cycle);
+            modes.push(mode);
+        });
+        privilegeChangeCache = {cycles, modes};
+        privilegeChangeCacheTrace = trace;
+        return privilegeChangeCache;
+    }
+
+    function privilegeDividerXs() {
+        if (!trace || !plot || !viewCount) return [];
+        const {cycles} = cachedPrivilegeChanges();
+        if (!cycles.length) return [];
+        const {left, right} = plot;
+        const width = right - left;
+        if (width <= 0) return [];
+        const first = lowerBound(cycles, viewStart);
+        const last = lowerBound(cycles, viewStart + viewCount);
+        const columns = new Set();
+        const maxColumn = Math.max(0, Math.floor(width) - 1);
+        const span = Math.max(1, viewCount - 1);
+        for (let index = first; index < last; index += 1) {
+            const fraction = viewCount <= 1 ? 0 : (cycles[index] - viewStart) / span;
+            const column = Math.min(maxColumn, Math.max(0, Math.floor(fraction * width)));
+            columns.add(column);
+        }
+        return [...columns].sort((a, b) => a - b)
+            .map(column => Math.min(right, left + column + 0.5));
+    }
 
     function retiredInWindow(cycle) {
         return trace.retiredAt(cycle) - trace.retiredAt(cycle - windowSize);
@@ -159,7 +209,7 @@ function createCpiChart(section, onSeek, privilege) {
             }
             previousSlope = slope;
         }
-        const color = drawSeriesFill(area, bands);
+        const color = drawSeriesFill(area, bands, showDividers ? privilegeDividerXs() : []);
         context.strokeStyle = context.fillStyle = color;
         context.lineWidth = 1.75;
         context.lineJoin = 'round';
@@ -183,7 +233,7 @@ function createCpiChart(section, onSeek, privilege) {
         return bands;
     }
 
-    function drawSeriesFill(area, bands) {
+    function drawSeriesFill(area, bands, switches) {
         const {left, right, top, bottom} = plot;
         const width = right - left;
         const height = bottom - top;
@@ -191,7 +241,12 @@ function createCpiChart(section, onSeek, privilege) {
         const masks = new Map();
         const dividers = new Path2D();
         const stripDividers = new Path2D();
-        let previousWidth = 0;
+        for (const boundary of switches) {
+            dividers.moveTo(boundary, top);
+            dividers.lineTo(boundary, bottom);
+            stripDividers.moveTo(boundary, bottom + 1);
+            stripDividers.lineTo(boundary, bottom + 4);
+        }
         for (const [index, {offset, color}] of bands.entries()) {
             const end = bands[index + 1]?.offset ?? 1;
             const x = left + offset * width;
@@ -200,15 +255,6 @@ function createCpiChart(section, onSeek, privilege) {
             stroke?.addColorStop(end, color);
             if (!masks.has(color)) masks.set(color, new Path2D());
             masks.get(color).rect(x, top, bandWidth, height);
-            // Keep the color changes crisp in narrow bands without covering them with divider ink.
-            if (previousWidth >= 2 && bandWidth >= 2) {
-                const boundary = Math.floor(x) + 0.5;
-                dividers.moveTo(boundary, top);
-                dividers.lineTo(boundary, bottom);
-                stripDividers.moveTo(boundary, bottom + 1);
-                stripDividers.lineTo(boundary, bottom + 4);
-            }
-            previousWidth = bandWidth;
         }
 
         context.save();
@@ -539,10 +585,11 @@ function createCpiChart(section, onSeek, privilege) {
         privilegeSwitches.height = height;
         const pixels = new Uint8Array(width);
         const last = Math.max(1, trace.cycleCount - 1);
+        const {cycles, modes} = cachedPrivilegeChanges();
         // Each device pixel keeps all destination modes that map to it.
-        trace.forEachPrivilegeChange((cycle, mode) => {
-            pixels[Math.round((cycle - 1) * (width - 1) / last)] |= 1 << mode;
-        });
+        for (let index = 0; index < cycles.length; index += 1) {
+            pixels[Math.round((cycles[index] - 1) * (width - 1) / last)] |= 1 << modes[index];
+        }
         const style = getComputedStyle(privilegeSwitches);
         const lanes = Object.entries(privilege);
         const barWidth = Math.max(1, Math.round(ratio));
@@ -671,6 +718,8 @@ function createCpiChart(section, onSeek, privilege) {
         cancelWheelZoom();
         building = undefined;
         trace = undefined;
+        privilegeChangeCache = undefined;
+        privilegeChangeCacheTrace = undefined;
         buckets = [];
         availableCycles = 0;
         viewStart = 1;
@@ -706,6 +755,11 @@ function createCpiChart(section, onSeek, privilege) {
         const size = automaticWindow(trace.cycleCount);
         chooseWindow(size, true);
         void rebuild(trace, size);
+    });
+    dividerButton?.addEventListener('click', () => {
+        showDividers = !showDividers;
+        dividerButton.setAttribute('aria-pressed', String(showDividers));
+        if (trace) draw();
     });
     follow.addEventListener('change', followPlayhead);
     navigator.addEventListener('pointerdown', event => {

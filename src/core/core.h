@@ -6,12 +6,19 @@
 #include "xlen.h"
 #include <stdint.h>
 #include <stddef.h>
-#include <stdio.h>
 
 struct RISCVSIMCPUState;
 struct TraceWriter;
 
-/* Physical bus: probe has no side effects. access: read=0, write=1, fetch=2, atomic RAM=3. */
+typedef enum SimBusAccess
+{
+    SIM_BUS_READ = 0,
+    SIM_BUS_WRITE = 1,
+    SIM_BUS_FETCH = 2,
+    SIM_BUS_ATOMIC_RAM = 3
+} SimBusAccess;
+
+/* Physical bus: probe has no side effects. access uses SimBusAccess. */
 typedef struct SimBus
 {
     void *opaque;

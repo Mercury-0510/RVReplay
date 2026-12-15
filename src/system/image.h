@@ -2,7 +2,6 @@
 #define SIM_IMAGE_H
 
 #include "memory.h"
-#include "../core/core.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

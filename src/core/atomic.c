@@ -1,6 +1,5 @@
 #include "core_internal.h"
 #include "cpu_state.h"
-#include "csr.h"
 #include "mmu.h"
 
 void in_core_invalidate_reservation(INCore *core, uint64_t address, unsigned width)
@@ -54,7 +53,7 @@ void in_core_atomic_memory(INCore *core)
             if (cause)
                 latch_set_exception(l, (unsigned)cause);
             else if (core->bus.probe
-                     ? core->bus.probe(core->bus.opaque, l->mem_paddr, width, 3)
+                     ? core->bus.probe(core->bus.opaque, l->mem_paddr, width, SIM_BUS_ATOMIC_RAM)
                      : !in_core_data_contains(core, l->mem_paddr, width))
                 latch_set_exception(l, is_lr ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS);
         }

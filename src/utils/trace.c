@@ -28,6 +28,11 @@ struct TraceWriter
 
 static int trace_writer_main(void *argument);
 
+static void trace_mark_failed(TraceWriter *trace)
+{
+    atomic_store_explicit(&trace->failed, 1, memory_order_release);
+}
+
 TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction)
 {
     TraceWriter *trace = malloc(sizeof(*trace));
@@ -46,9 +51,9 @@ TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction
     trace->produced = trace->consumed = trace->count = 0;
     trace->closing = 0;
     (void)gzbuffer(trace->file, 65536);
-    const uint8_t header[] = {'R', 'V', 'T', '2', RISCV_XLEN, (uint8_t)branch_prediction};
+    const uint8_t header[RVT2_HEADER_SIZE] = {'R', 'V', 'T', '2', RISCV_XLEN, (uint8_t)branch_prediction};
     if (trace_write_bytes(trace->file, header, sizeof(header)))
-        atomic_store_explicit(&trace->failed, 1, memory_order_relaxed);
+        trace_mark_failed(trace);
 
     if (mtx_init(&trace->mutex, mtx_plain) != thrd_success)
         goto fail_sync;
@@ -75,13 +80,13 @@ fail_sync:
 
 int trace_failed(const TraceWriter *trace)
 {
-    return trace && atomic_load_explicit(&trace->failed, memory_order_relaxed);
+    return trace && atomic_load_explicit(&trace->failed, memory_order_acquire);
 }
 
 static int trace_writer_main(void *argument)
 {
     TraceWriter *trace = argument;
-    int failed = atomic_load_explicit(&trace->failed, memory_order_relaxed);
+    int failed = atomic_load_explicit(&trace->failed, memory_order_acquire);
     for (;;)
     {
         mtx_lock(&trace->mutex);
@@ -97,7 +102,10 @@ static int trace_writer_main(void *argument)
         mtx_unlock(&trace->mutex);
 
         if (!failed && trace_encode_block(trace->file, buffer))
+        {
             failed = 1;
+            trace_mark_failed(trace);
+        }
 
         mtx_lock(&trace->mutex);
         trace->consumed++;
@@ -106,14 +114,18 @@ static int trace_writer_main(void *argument)
     }
     if (!failed)
     {
-        const uint8_t end[] = {0, 0};
+        const uint8_t end[RVT2_END_MARKER_SIZE] = {0, 0};
         if (trace_write_bytes(trace->file, end, sizeof(end)))
+        {
             failed = 1;
+            trace_mark_failed(trace);
+        }
     }
     if (gzclose(trace->file) != Z_OK)
+    {
         failed = 1;
-    if (failed)
-        atomic_store_explicit(&trace->failed, 1, memory_order_relaxed);
+        trace_mark_failed(trace);
+    }
     return failed;
 }
 
@@ -121,7 +133,7 @@ int trace_close(TraceWriter *trace)
 {
     if (!trace) return 0;
     mtx_lock(&trace->mutex);
-    if (trace->count && !atomic_load_explicit(&trace->failed, memory_order_relaxed))
+    if (trace->count && !atomic_load_explicit(&trace->failed, memory_order_acquire))
     {
         const unsigned index = trace->produced % TRACE_BUFFERS;
         trace->buffers[index].count = trace->count;
@@ -139,7 +151,7 @@ int trace_close(TraceWriter *trace)
     mtx_destroy(&trace->mutex);
     cnd_destroy(&trace->ready);
     cnd_destroy(&trace->free_slots);
-    failed = failed || atomic_load_explicit(&trace->failed, memory_order_relaxed);
+    failed = failed || atomic_load_explicit(&trace->failed, memory_order_acquire);
     free(trace);
     return failed;
 }
@@ -286,7 +298,7 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
                  PipelineFlush flush, int interrupt, unsigned irq_priv)
 {
     TraceWriter *trace = core->trace;
-    if (atomic_load_explicit(&trace->failed, memory_order_relaxed)) return;
+    if (atomic_load_explicit(&trace->failed, memory_order_acquire)) return;
     if (trace->count == 0)
     {
         mtx_lock(&trace->mutex);
@@ -302,9 +314,13 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
     const bool hold_id = hold_ex || core->execute_stalled;
     const bool issue = !hold_id && !core->stalled && flush < FLUSH_EX;
     const bool execute = !hold_ex && flush < FLUSH_MEM;
-    const unsigned redirect = core->redirected ? 1 : flush == FLUSH_WB && !core->halted ? 2 : 0;
-    const unsigned stall = core->memory_stalled ? 3 : core->execute_stalled ? 2 :
-                           core->stalled ? 1 : core->irq_draining ? 4 : 0;
+    const unsigned redirect = core->redirected ? TRACE_REDIRECT_EX
+                            : flush == FLUSH_WB && !core->halted ? TRACE_REDIRECT_CONTROL
+                            : TRACE_REDIRECT_NONE;
+    const unsigned stall = core->memory_stalled ? TRACE_STALL_MEM
+                          : core->execute_stalled ? TRACE_STALL_EX
+                          : core->stalled ? TRACE_STALL_ID
+                          : core->irq_draining ? TRACE_STALL_IRQ : TRACE_STALL_NONE;
 
     out[FETCH_PC] = rv_word(fetch_pc);
     out[NEXT_PC] = rv_word(core->fetch_pc);
@@ -314,17 +330,17 @@ void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
                  (stall << FLAGS_STALL_SHIFT) | ((unsigned)flush << FLAGS_FLUSH_SHIFT) |
                  ((unsigned)core->simcpu->priv << FLAGS_PRIV_SHIFT);
     capture_prediction(out, &core->fetch, execute && !core->execute_stalled ? &core->execute : NULL);
-    capture_stage(out + STAGES, &core->fetch, ADVANCE, LATCH_ONLY);
-    capture_stage(out + STAGES + ST_FIELDS, &core->decode,
+    capture_stage(out + STAGE_IF, &core->fetch, ADVANCE, LATCH_ONLY);
+    capture_stage(out + STAGE_ID, &core->decode,
                   issue ? ADVANCE : core->stalled ? WAITING : hold_id ? HELD : FLUSHED,
                   issue ? OPERANDS : LATCH_ONLY);
-    capture_stage(out + STAGES + 2 * ST_FIELDS, &core->execute,
+    capture_stage(out + STAGE_EX, &core->execute,
                   hold_ex ? HELD : core->execute_stalled ? WAITING : execute ? ADVANCE : FLUSHED,
                   execute ? EXECUTION : LATCH_ONLY);
-    capture_stage(out + STAGES + 3 * ST_FIELDS, &core->memory,
+    capture_stage(out + STAGE_MEM, &core->memory,
                   core->memory_stalled ? WAITING : flush == FLUSH_WB ? FLUSHED : ADVANCE,
                   flush == FLUSH_WB ? LATCH_ONLY : ADDRESSES);
-    capture_stage(out + STAGES + 4 * ST_FIELDS, &core->commit,
+    capture_stage(out + STAGE_WB, &core->commit,
                   core->commit.latch.has_exception ? TRAP : RETIRED, ADDRESSES);
     capture_events(out, &core->commit, interrupt, irq_priv);
     capture_control(out, core->simcpu);

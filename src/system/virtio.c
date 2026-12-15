@@ -2,8 +2,6 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "virtio_internal.h"
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -19,7 +17,7 @@ void sim_virtio_init(SimVirtio *device, uint8_t *ram, uint64_t base, size_t size
     *device = (SimVirtio){.ram = ram, .ram_base = base, .ram_size = size};
 }
 
-int sim_virtio_open(SimVirtio *device, const char *path, int readonly)
+int sim_virtio_open(SimVirtio *device, const char *path, bool readonly)
 {
     if (device->image)
         return -1;
@@ -28,7 +26,7 @@ int sim_virtio_open(SimVirtio *device, const char *path, int readonly)
         return -1;
     struct stat info;
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
-        info.st_size % 512)
+        info.st_size % VIRTIO_SECTOR_SIZE)
     {
         close(fd);
         return -1;
@@ -40,8 +38,8 @@ int sim_virtio_open(SimVirtio *device, const char *path, int readonly)
         return -1;
     }
     device->image = image;
-    device->sectors = (uint64_t)info.st_size / 512;
-    device->readonly = readonly != 0;
+    device->sectors = (uint64_t)info.st_size / VIRTIO_SECTOR_SIZE;
+    device->readonly = readonly;
     device->state = (SimVirtioState){0};
     return 0;
 }
@@ -104,7 +102,7 @@ int sim_virtio_read(const SimVirtio *device, uint64_t address, unsigned width, u
         uint8_t config[VIRTIO_CONFIG_SIZE] = {0};
         put_le(config, 8, device->sectors);
         put_le(config + 8, 4, VIRTIO_SEGMENT_MAX);
-        put_le(config + 12, 4, VIRTIO_QUEUE_MAX - 2);
+        put_le(config + 12, 4, VIRTIO_BLK_QUEUES);
         *value = get_le(config + (offset - VIRTIO_REG_CONFIG), width);
         return 0;
     }
@@ -137,7 +135,7 @@ static void write_status(SimVirtio *device, uint32_t value)
         *s = (SimVirtioState){0};
         return;
     }
-    value &= 0x8f; /* NEEDS_RESET is device-owned. */
+    value &= VIRTIO_STATUS_WRITABLE; /* NEEDS_RESET is device-owned. */
     value |= s->status;
     if ((value & VIRTIO_FEATURES_OK) && !(s->status & VIRTIO_FEATURES_OK) &&
         (!(value & VIRTIO_DRIVER) || !(value & VIRTIO_ACKNOWLEDGE) ||
@@ -184,7 +182,7 @@ int sim_virtio_write(SimVirtio *device, uint64_t address, unsigned width, uint64
     case VIRTIO_REG_QUEUE_NOTIFY:
         if (!v) virtio_notify(device);
         break;
-    case VIRTIO_REG_INTERRUPT_ACK: s->interrupt_status &= ~(v & 3u); break;
+    case VIRTIO_REG_INTERRUPT_ACK: s->interrupt_status &= ~(v & VIRTIO_INT_ALL); break;
     case VIRTIO_REG_STATUS: write_status(device, v); break;
     case VIRTIO_REG_QUEUE_DESC_LOW: case VIRTIO_REG_QUEUE_DESC_HIGH:
     case VIRTIO_REG_QUEUE_AVAIL_LOW: case VIRTIO_REG_QUEUE_AVAIL_HIGH:

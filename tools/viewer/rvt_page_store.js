@@ -35,10 +35,13 @@ async function createRvtPageStore({signal} = {}) {
     signal?.throwIfAborted();
     const database = await openRvtPageDatabase(signal);
     const session = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-');
+    const pending = new Map();
     const fallback = new Map();
     const io = new AbortController();
+    const maxPendingPages = 16;
     let writable = Boolean(database);
     let cleanup;
+    let writes = Promise.resolve();
 
     function requestPage(mode, action) {
         return new Promise((resolve, reject) => {
@@ -49,44 +52,48 @@ async function createRvtPageStore({signal} = {}) {
         });
     }
 
-    async function transcode(blob, GzipStream, resultType) {
-        const stream = blob.stream().pipeThrough(new GzipStream('gzip'), {signal: io.signal});
-        try {
-            return await new Response(stream)[resultType]();
-        } catch (error) {
-            io.signal.throwIfAborted();
-            throw error;
-        }
+    function queueWrite(id, bytes) {
+        pending.set(id, bytes);
+        writes = writes.then(async () => {
+            if (io.signal.aborted || pending.get(id) !== bytes) return;
+            if (!writable) {
+                fallback.set(id, bytes);
+                pending.delete(id);
+                return;
+            }
+            try {
+                await requestPage('readwrite', pages => pages.put(bytes, [session, id]));
+            } catch {
+                if (io.signal.aborted) return;
+                writable = false;
+                fallback.set(id, bytes);
+            } finally {
+                if (pending.get(id) === bytes) pending.delete(id);
+            }
+        });
     }
 
     async function write(id, bytes) {
         io.signal.throwIfAborted();
-        const compressed = await transcode(new Blob([bytes]), CompressionStream, 'blob');
-        io.signal.throwIfAborted();
-        if (writable) {
-            try {
-                await requestPage('readwrite', pages => pages.put(compressed, [session, id]));
-                io.signal.throwIfAborted();
-                return;
-            } catch {
-                io.signal.throwIfAborted();
-                writable = false;
-            }
+        if (!database || !writable) {
+            fallback.set(id, bytes);
+            return;
         }
-        fallback.set(id, compressed);
+        queueWrite(id, bytes);
+        if (pending.size >= maxPendingPages) await writes;
     }
 
     async function read(id) {
         io.signal.throwIfAborted();
-        let compressed = fallback.get(id);
-        if (!compressed && database) {
-            compressed = await requestPage('readonly', pages => pages.get([session, id]));
-        }
+        const queued = pending.get(id);
+        if (queued) return queued;
+        const stored = fallback.get(id);
+        if (stored) return stored;
+        if (!database) throw new Error('RVT 回放缓存页缺失');
+        const page = await requestPage('readonly', pages => pages.get([session, id]));
         io.signal.throwIfAborted();
-        if (!compressed) throw new Error('RVT 回放缓存页缺失');
-        const buffer = await transcode(compressed, DecompressionStream, 'arrayBuffer');
-        io.signal.throwIfAborted();
-        return new Uint8Array(buffer);
+        if (!page) throw new Error('RVT 回放缓存页缺失');
+        return page instanceof Uint8Array ? page : new Uint8Array(page);
     }
 
     function pageHidden(event) {
@@ -96,10 +103,12 @@ async function createRvtPageStore({signal} = {}) {
     function close() {
         if (cleanup) return cleanup;
         io.abort();
+        pending.clear();
         fallback.clear();
         signal?.removeEventListener('abort', close);
         globalThis.removeEventListener?.('pagehide', pageHidden);
         cleanup = (async () => {
+            await writes;
             if (!database) return;
             try {
                 await requestPage('readwrite', pages =>

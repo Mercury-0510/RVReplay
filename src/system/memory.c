@@ -76,16 +76,14 @@ int sim_memory_init(SimMemory *m, uint64_t base, size_t size)
     if (!size || (size & 4095) || (base & 4095) ||
         size > UINT64_MAX - base)
         return -1;
-    if (base < (uint64_t)SIM_UART_BASE + SIM_UART_SIZE &&
-        (uint64_t)base + size > SIM_UART_BASE)
-        return -1;
-    if (base < (uint64_t)SIM_PLIC_BASE + SIM_PLIC_SIZE && base + size > SIM_PLIC_BASE)
-        return -1;
-    if (base < (uint64_t)SIM_VIRTIO_BASE + SIM_VIRTIO_SIZE && base + size > SIM_VIRTIO_BASE)
-        return -1;
-    if ((base < (uint64_t)SIM_MTIME + 8 && (uint64_t)base + size > SIM_MTIME) ||
-        (base < (uint64_t)SIM_MTIMECMP + 8 && (uint64_t)base + size > SIM_MTIMECMP))
-        return -1;
+    const uint64_t ram_end = base + size;
+    for (size_t i = 0; i < sizeof(MMIO_DEVICES) / sizeof(MMIO_DEVICES[0]); ++i)
+    {
+        const uint64_t device_base = MMIO_DEVICES[i].base;
+        const uint64_t device_end = device_base + MMIO_DEVICES[i].size;
+        if (base < device_end && ram_end > device_base)
+            return -1;
+    }
     m->ram = calloc(1, size);
     if (!m->ram)
         return -1;
@@ -122,7 +120,7 @@ static const MmioDevice *find_mmio(uint64_t addr, unsigned width)
 static int probe(void *opaque, uint64_t addr, unsigned width, int access)
 {
     const SimMemory *m = opaque;
-    if ((unsigned)access > 3 || !valid_access(m, addr, width))
+    if ((unsigned)access > SIM_BUS_ATOMIC_RAM || !valid_access(m, addr, width))
         return -1;
     if (contains(m->base, m->size, addr, width))
         return 0;
@@ -202,7 +200,7 @@ static int read_bus(void *opaque, uint64_t addr, unsigned width, uint64_t *value
         return 0;
     }
     const MmioDevice *device = find_mmio(addr, width);
-    if (!device || device->probe(addr, width, 0))
+    if (!device || device->probe(addr, width, SIM_BUS_READ))
         return -1;
     m->reads++;
     if (device->count_device)
@@ -222,7 +220,7 @@ static int write_bus(void *opaque, uint64_t addr, unsigned width, uint64_t value
         return 0;
     }
     const MmioDevice *device = find_mmio(addr, width);
-    if (!device || device->probe(addr, width, 1))
+    if (!device || device->probe(addr, width, SIM_BUS_WRITE))
         return -1;
     m->writes++;
     if (device->count_device)

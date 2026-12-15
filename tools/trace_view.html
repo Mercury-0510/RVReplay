@@ -13,6 +13,10 @@
             <h1>RVReplay</h1>
             <span class="architecture mono" id="arch"></span>
             <p id="import-status" class="muted" role="status"></p>
+            <div id="load-progress" class="load-progress" role="progressbar" aria-label="加载进度"
+                aria-valuemin="0" aria-valuemax="100" hidden>
+                <span id="load-progress-bar"></span>
+            </div>
         </div>
         <div class="imports" role="group" aria-label="导入文件">
             <button id="open-trace" class="import-action" type="button">导入轨迹</button>
@@ -51,6 +55,7 @@
                     <div class="cpi-window-controls">
                         <label class="cpi-window">窗口<input id="cpi-window" type="number" min="1" step="1" value="32">拍</label>
                         <button id="cpi-auto" type="button" aria-label="自动选择 CPI 窗口" title="按轨迹长度选择窗口" disabled>自动</button>
+                        <button id="cpi-dividers" type="button" aria-label="显示特权态切换分割线" aria-pressed="true" title="显示或隐藏特权态切换分割线">分割线</button>
                         <label class="follow"><input id="cpi-follow" type="checkbox">跟随当前拍</label>
                     </div>
                 </div>

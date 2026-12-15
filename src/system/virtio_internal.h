@@ -33,6 +33,22 @@ enum
     VIRTIO_CONFIG_SIZE = 0x10
 };
 
+enum
+{
+    VIRTIO_STATUS_WRITABLE = VIRTIO_ACKNOWLEDGE | VIRTIO_DRIVER | VIRTIO_DRIVER_OK |
+                             VIRTIO_FEATURES_OK | VIRTIO_FAILED,
+    VIRTIO_INT_QUEUE = 1u,
+    VIRTIO_INT_CONFIG = 2u,
+    VIRTIO_INT_ALL = VIRTIO_INT_QUEUE | VIRTIO_INT_CONFIG,
+    VIRTIO_AVAIL_F_NO_INTERRUPT = 1u,
+    VIRTIO_DESC_SIZE = 16u,
+    VIRTIO_AVAIL_HEADER_SIZE = 4u,
+    VIRTIO_AVAIL_ENTRY_SIZE = 2u,
+    VIRTIO_USED_HEADER_SIZE = 4u,
+    VIRTIO_USED_ENTRY_SIZE = 8u,
+    VIRTIO_USED_ID_SIZE = 4u
+};
+
 static inline uint64_t get_le(const uint8_t *bytes, unsigned width)
 {
     uint64_t value = 0;

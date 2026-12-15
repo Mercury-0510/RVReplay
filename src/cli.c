@@ -21,8 +21,10 @@ static const char USAGE[] =
     "IMAGE is a matching ELF executable or a raw little-endian binary.\n"
     "\nOptions\n"
     "  --stop-pc ADDRESS|SYMBOL  Stop after the specified instruction retires.\n"
-    "  --max-cycles N           Limit the run to N cycles (default: 100000).\n"
-    "  --base ADDRESS           Load address for a raw image (default: 0x80000000).\n"
+    "  --max-cycles N           Limit the run to N cycles (default: "
+    CLI_STRINGIFY(CLI_DEFAULT_MAX_CYCLES) ").\n"
+    "  --base ADDRESS           Load address for a raw image (default: "
+    CLI_STRINGIFY(CLI_DEFAULT_LOAD_BASE) ").\n"
     "  --ram-size BYTES         Override the guest RAM size.\n"
     "  --disk FILE              Attach an existing raw disk image. Writes persist.\n"
     "  --disk-readonly          Attach the disk read-only.\n"
@@ -51,7 +53,7 @@ int cli_parse_number(const char *s, uint64_t *out)
 typedef struct OptionSpec
 {
     const char *name;
-    int has_value;
+    bool has_value;
     int id;
 } OptionSpec;
 
@@ -70,16 +72,16 @@ enum
 };
 
 static const OptionSpec OPTION_SPECS[] = {
-    {"--help", 0, OPT_HELP},
-    {"--trace", 1, OPT_TRACE},
-    {"--base", 1, OPT_BASE},
-    {"--ram-size", 1, OPT_RAM_SIZE},
-    {"--max-cycles", 1, OPT_MAX_CYCLES},
-    {"--throttle", 1, OPT_THROTTLE},
-    {"--stop-pc", 1, OPT_STOP_PC},
-    {"--disk", 1, OPT_DISK},
-    {"--disk-readonly", 0, OPT_DISK_READONLY},
-    {"--branch-predictor", 1, OPT_BRANCH_PREDICTOR},
+    {"--help", false, OPT_HELP},
+    {"--trace", true, OPT_TRACE},
+    {"--base", true, OPT_BASE},
+    {"--ram-size", true, OPT_RAM_SIZE},
+    {"--max-cycles", true, OPT_MAX_CYCLES},
+    {"--throttle", true, OPT_THROTTLE},
+    {"--stop-pc", true, OPT_STOP_PC},
+    {"--disk", true, OPT_DISK},
+    {"--disk-readonly", false, OPT_DISK_READONLY},
+    {"--branch-predictor", true, OPT_BRANCH_PREDICTOR},
 };
 
 static const OptionSpec *find_option(const char *name)
@@ -101,8 +103,8 @@ static int same_file(const char *left, const char *right)
 ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
 {
     *cfg = (CliConfig){
-        .load_base = UINT32_C(0x80000000),
-        .cycles = 100000,
+        .load_base = CLI_DEFAULT_LOAD_BASE,
+        .cycles = CLI_DEFAULT_MAX_CYCLES,
         .branch_prediction = BRANCH_PREDICT_TWO_BIT,
     };
 
@@ -143,7 +145,7 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
             cfg->disk = value;
             break;
         case OPT_DISK_READONLY:
-            cfg->disk_readonly = 1;
+            cfg->disk_readonly = true;
             break;
         case OPT_BRANCH_PREDICTOR:
             if (!strcmp(value, "none"))
@@ -168,7 +170,7 @@ ParseResult cli_parse_options(int argc, char **argv, CliConfig *cfg)
                 return PARSE_ERROR;
             }
             cfg->load_base = parsed;
-            cfg->load_base_given = 1;
+            cfg->load_base_given = true;
             break;
         case OPT_RAM_SIZE:
 

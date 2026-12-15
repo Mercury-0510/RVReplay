@@ -23,13 +23,20 @@ static unsigned effective_privilege(const RISCVSIMCPUState *cpu, MmuAccess acces
 
 static int access_fault(MmuAccess access)
 {
-    return access == MMU_FETCH ? 1 : access == MMU_LOAD ? 5 : 7;
+    return access == MMU_FETCH ? EXC_INSN_ACCESS
+         : access == MMU_LOAD ? EXC_LOAD_ACCESS : EXC_STORE_ACCESS;
 }
 
 static unsigned required_permission(MmuAccess access)
 {
-    return access == MMU_FETCH ? PMP_X : access == MMU_LOAD ? PMP_R
-           : access == MMU_STORE ? PMP_W : PMP_R | PMP_W;
+    switch (access)
+    {
+    case MMU_FETCH: return PMP_ACCESS_FETCH;
+    case MMU_LOAD: return PMP_ACCESS_LOAD;
+    case MMU_STORE: return PMP_ACCESS_STORE;
+    case MMU_AMO: return PMP_ACCESS_AMO;
+    }
+    return 0;
 }
 
 static int physical_access_ok(const INCore *core, uint64_t pa, unsigned width,
@@ -49,7 +56,7 @@ static int pte_access_ok(const INCore *core, uint64_t address, unsigned need)
 {
     /* Atomic-RAM probe excludes MMIO, including side-effecting UART reads. */
     return core->bus.probe &&
-           !core->bus.probe(core->bus.opaque, address, 8, 3) &&
+           !core->bus.probe(core->bus.opaque, address, 8, SIM_BUS_ATOMIC_RAM) &&
            pmp_ok_for_priv(core->simcpu, address, 8, need, PRIV_S);
 }
 
@@ -78,7 +85,8 @@ static int walk_sv39(INCore *core, uint64_t va, unsigned width, unsigned priv, M
                      unsigned ad_bits, int update_ad, Sv39TlbEntry *entry, uint64_t *pa)
 {
     const RISCVSIMCPUState *cpu = core->simcpu;
-    const int page_fault = access == MMU_FETCH ? 12 : access == MMU_LOAD ? 13 : 15;
+    const int page_fault = access == MMU_FETCH ? EXC_INSN_PAGE_FAULT
+                        : access == MMU_LOAD ? EXC_LOAD_PAGE_FAULT : EXC_STORE_PAGE_FAULT;
     uint64_t upper = va >> 39;
     if (upper != ((va & (UINT64_C(1) << 38)) ? (UINT64_C(1) << 25) - 1 : 0))
         return page_fault;
@@ -161,7 +169,7 @@ int mmu_translate(INCore *core, uint64_t va, unsigned width, MmuAccess access,
         return access_fault(access);
     unsigned priv = effective_privilege(core->simcpu, access);
 #if RISCV_XLEN == 64
-    if (priv != PRIV_M && (core->simcpu->csr[CSR_SATP] >> 60) == 8)
+    if (priv != PRIV_M && (core->simcpu->csr[CSR_SATP] & SATP_MODE_MASK) == SATP_MODE_SV39)
         return translate_sv39(core, va, width, priv, access, update_ad, pa);
 #else
     (void)update_ad;

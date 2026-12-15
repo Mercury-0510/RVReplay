@@ -32,6 +32,7 @@
 
 #define FUNCT7_MULDIV 0x01u
 #define FUNCT7_ALT 0x20u
+#define FUNCT7_SHIFT_ALT (FUNCT7_ALT >> 1)
 
 /* Instruction field extraction. */
 static inline unsigned insn_rd(uint32_t insn) { return (insn >> 7) & 31u; }
@@ -39,6 +40,7 @@ static inline unsigned insn_rs1(uint32_t insn) { return (insn >> 15) & 31u; }
 static inline unsigned insn_rs2(uint32_t insn) { return (insn >> 20) & 31u; }
 static inline unsigned insn_funct3(uint32_t insn) { return (insn >> 12) & 7u; }
 static inline unsigned insn_funct7(uint32_t insn) { return insn >> 25; }
+static inline unsigned insn_shift_funct6(uint32_t insn) { return insn_funct7(insn) >> 1; }
 static inline unsigned insn_amo_op(uint32_t insn) { return insn >> 27; }
 static inline unsigned rv_mem_width(unsigned funct3) { return 1u << (funct3 & 3u); }
 static inline unsigned rv_insn_width(uint32_t insn) { return rv_mem_width(insn_funct3(insn)); }

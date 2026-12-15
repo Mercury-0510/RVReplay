@@ -3,6 +3,19 @@
 
 enum ColumnMode { ZERO, XOR, DELTA };
 
+enum
+{
+    VARINT_VALUE_BITS = 7,
+    VARINT_VALUE_MASK = (1 << VARINT_VALUE_BITS) - 1,
+    VARINT_CONTINUATION_BIT = 1 << VARINT_VALUE_BITS,
+    VARINT_MAX_BYTES = 10,
+    COUNT_BYTES = 2,
+    MODE_BITS = 2,
+    MODES_PER_BYTE = 8 / MODE_BITS
+};
+
+_Static_assert(BLOCK_CYCLES <= UINT16_MAX, "block cycle count must fit in 16 bits");
+
 int trace_write_bytes(gzFile file, const void *data, unsigned size)
 {
     return gzwrite(file, data, size) == (int)size ? 0 : -1;
@@ -17,14 +30,14 @@ static uint64_t zigzag_delta(uint64_t value, uint64_t previous)
 static unsigned varint_size(uint64_t word)
 {
     unsigned bytes = 1;
-    for (; word >= 128; word >>= 7) ++bytes;
+    for (; word >= VARINT_CONTINUATION_BIT; word >>= VARINT_VALUE_BITS) ++bytes;
     return bytes;
 }
 
 static uint8_t *put_varint(uint8_t *out, uint64_t word)
 {
-    for (; word >= 128; word >>= 7)
-        *out++ = (uint8_t)(word | 128);
+    for (; word >= VARINT_CONTINUATION_BIT; word >>= VARINT_VALUE_BITS)
+        *out++ = (uint8_t)((word & VARINT_VALUE_MASK) | VARINT_CONTINUATION_BIT);
     *out++ = (uint8_t)word;
     return out;
 }
@@ -40,7 +53,7 @@ static enum ColumnMode column_mode(const TraceBuffer *buffer, unsigned field)
         const uint64_t mask = value ^ previous;
         const uint64_t delta = zigzag_delta(value, previous);
         /* Equal one-byte costs cancel when comparing the two encodings. */
-        if ((mask | delta) >= 128)
+        if ((mask | delta) >= VARINT_CONTINUATION_BIT)
         {
             xor_size += varint_size(mask);
             delta_size += varint_size(delta);
@@ -52,7 +65,9 @@ static enum ColumnMode column_mode(const TraceBuffer *buffer, unsigned field)
 
 int trace_encode_block(gzFile file, const TraceBuffer *buffer)
 {
-    uint8_t header[2 + (FRAME_FIELDS + 3) / 4] = {
+    if (buffer->count > BLOCK_CYCLES)
+        return -1;
+    uint8_t header[COUNT_BYTES + (FRAME_FIELDS + MODES_PER_BYTE - 1) / MODES_PER_BYTE] = {
         (uint8_t)buffer->count, (uint8_t)(buffer->count >> 8)
     };
     /* One contiguous pass skips strided encoding scans for all-zero columns. */
@@ -64,12 +79,13 @@ int trace_encode_block(gzFile file, const TraceBuffer *buffer)
     for (unsigned field = 0; field < FRAME_FIELDS; ++field)
     {
         modes[field] = nonzero[field] ? column_mode(buffer, field) : ZERO;
-        header[2 + field / 4] |= (uint8_t)(modes[field] << (2 * (field % 4)));
+        header[COUNT_BYTES + field / MODES_PER_BYTE] |=
+            (uint8_t)(modes[field] << (MODE_BITS * (field % MODES_PER_BYTE)));
     }
     if (trace_write_bytes(file, header, sizeof(header)))
         return -1;
 
-    uint8_t column[BLOCK_CYCLES * 10];
+    uint8_t column[BLOCK_CYCLES * VARINT_MAX_BYTES];
     for (unsigned field = 0; field < FRAME_FIELDS; ++field)
     {
         if (modes[field] == ZERO) continue;

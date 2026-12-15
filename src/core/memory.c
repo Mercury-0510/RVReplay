@@ -89,7 +89,7 @@ int in_core_commit_memory(INCore *core, InsnLatch *l)
     uint64_t value = 0;
     if (in_core_read_data(core, l->mem_paddr, width, &value))
         return EXC_LOAD_ACCESS;
-    /* funct3 0/1/2 are signed loads; 3 and 6 are 64/32-bit unsigned loads. */
+    /* funct3 0/1/2 are signed loads; 3..6 are unsigned loads. */
     l->result = f3 <= 2 ? rv_sext(value, width * 8) : value;
     return 0;
 }

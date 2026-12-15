@@ -12,7 +12,7 @@ void sim_uart_attach(SimUart *uart, int input_fd, FILE *output)
 {
     uart->input_fd = input_fd;
     uart->output = output;
-    uart->eof = uart->failed = 0;
+    uart->eof = uart->failed = false;
 }
 
 int sim_uart_receive(SimUart *uart, uint8_t value)
@@ -31,20 +31,20 @@ void sim_uart_poll(SimUart *uart)
     struct pollfd fd = {.fd = uart->input_fd, .events = POLLIN};
     int ready = poll(&fd, 1, 0); /* 不阻塞 CPU 与模拟定时器。 */
     if (ready < 0) {
-        if (errno != EINTR) uart->failed = 1;
+        if (errno != EINTR) uart->failed = true;
         return;
     }
     if (!ready) return;
     if (fd.revents & (POLLERR | POLLNVAL)) {
-        uart->failed = 1;
+        uart->failed = true;
         return;
     }
     if (!(fd.revents & (POLLIN | POLLHUP))) return;
     uint8_t bytes[UART_RX_CAPACITY];
     ssize_t count = read(uart->input_fd, bytes, UART_RX_CAPACITY - uart->count);
-    if (count == 0) uart->eof = 1;
+    if (count == 0) uart->eof = true;
     else if (count < 0) {
-        if (errno != EINTR && errno != EAGAIN) uart->failed = 1;
+        if (errno != EINTR && errno != EAGAIN) uart->failed = true;
     } else {
         for (ssize_t i = 0; i < count; ++i) sim_uart_receive(uart, bytes[i]);
     }
@@ -126,7 +126,7 @@ int sim_uart_write(SimUart *uart, uint64_t addr, uint64_t value)
     default: return -1;
     }
     if (uart->output && (fputc((uint8_t)value, uart->output) == EOF || fflush(uart->output))) {
-        uart->failed = 1;
+        uart->failed = true;
         return -1;
     }
     return 0;

@@ -35,7 +35,7 @@ static void dma_written(SimVirtio *device)
 void virtio_broken_queue(SimVirtio *device)
 {
     device->state.status |= VIRTIO_NEEDS_RESET;
-    device->state.interrupt_status |= 2;
+    device->state.interrupt_status |= VIRTIO_INT_CONFIG;
     device->errors++;
 }
 
@@ -45,8 +45,9 @@ int virtio_queue_valid(SimVirtio *device)
     unsigned n = s->queue_num;
     return n && n <= VIRTIO_QUEUE_MAX && !(n & (n - 1)) &&
            !(s->desc & 15) && !(s->avail & 1) && !(s->used & 3) &&
-           dma(device, s->desc, 16 * n) && dma(device, s->avail, 4 + 2 * n) &&
-           dma(device, s->used, 4 + 8 * n);
+           dma(device, s->desc, VIRTIO_DESC_SIZE * n) &&
+           dma(device, s->avail, VIRTIO_AVAIL_HEADER_SIZE + VIRTIO_AVAIL_ENTRY_SIZE * n) &&
+           dma(device, s->used, VIRTIO_USED_HEADER_SIZE + VIRTIO_USED_ENTRY_SIZE * n);
 }
 
 static int descriptor_chain(SimVirtio *device, unsigned head, Descriptor *chain, unsigned *count)
@@ -58,7 +59,8 @@ static int descriptor_chain(SimVirtio *device, unsigned head, Descriptor *chain,
         if (id >= device->state.queue_num || (seen & (1u << id)))
             return -1;
         seen |= 1u << id;
-        const uint8_t *raw = dma(device, device->state.desc + 16 * id, 16);
+        const uint8_t *raw = dma(device, device->state.desc + VIRTIO_DESC_SIZE * id,
+                                 VIRTIO_DESC_SIZE);
         Descriptor d = {get_le(raw, 8), (uint32_t)get_le(raw + 8, 4),
                         (uint16_t)get_le(raw + 12, 2), (uint16_t)get_le(raw + 14, 2)};
         if ((d.flags & ~(DESC_NEXT | DESC_WRITE)) || !dma(device, d.address, d.length))
@@ -67,6 +69,22 @@ static int descriptor_chain(SimVirtio *device, unsigned head, Descriptor *chain,
         if (!(d.flags & DESC_NEXT))
             return 0;
         id = d.next;
+    }
+}
+
+static void copy_chain(SimVirtio *device, const Descriptor *chain, unsigned count,
+                       uint8_t *buffer, bool to_guest)
+{
+    size_t offset = 0;
+    for (unsigned i = 1; i + 1 < count; ++i)
+    {
+        if (!chain[i].length) continue;
+        uint8_t *guest = dma(device, chain[i].address, chain[i].length);
+        if (to_guest)
+            memcpy(guest, buffer + offset, chain[i].length);
+        else
+            memcpy(buffer + offset, guest, chain[i].length);
+        offset += chain[i].length;
     }
 }
 
@@ -102,8 +120,9 @@ static int request(SimVirtio *device, unsigned head, uint32_t *written)
         else if (count != 2)
             status = BLK_IOERR;
     }
-    else if ((total & 511) || sector > device->sectors ||
-             total / 512 > device->sectors - sector || (type == BLK_OUT && device->readonly))
+    else if ((total & VIRTIO_SECTOR_MASK) || sector > device->sectors ||
+             total / VIRTIO_SECTOR_SIZE > device->sectors - sector ||
+             (type == BLK_OUT && device->readonly))
         status = BLK_IOERR;
     uint8_t *buffer = NULL;
     if (status == BLK_OK && total)
@@ -113,25 +132,16 @@ static int request(SimVirtio *device, unsigned head, uint32_t *written)
             status = BLK_IOERR;
     }
     if (status == BLK_OK && type == BLK_OUT)
-    {
-        size_t offset = 0;
-        for (unsigned i = 1; i + 1 < count; ++i)
-        {
-            if (chain[i].length)
-                memcpy(buffer + offset, dma(device, chain[i].address, chain[i].length),
-                       chain[i].length);
-            offset += chain[i].length;
-        }
-    }
+        copy_chain(device, chain, count, buffer, false);
     if (status == BLK_OK)
     {
         clearerr(device->image);
-        int failed = 0;
+        bool failed = false;
         if (type == BLK_FLUSH)
             failed = fflush(device->image) || (!device->readonly && fsync(fileno(device->image)));
         else
         {
-            failed = fseeko(device->image, (off_t)(sector * 512), SEEK_SET) != 0;
+            failed = fseeko(device->image, (off_t)(sector * VIRTIO_SECTOR_SIZE), SEEK_SET) != 0;
             if (!failed && total)
                 failed = type == BLK_IN ? fread(buffer, 1, total, device->image) != total :
                                          fwrite(buffer, 1, total, device->image) != total;
@@ -148,14 +158,7 @@ static int request(SimVirtio *device, unsigned head, uint32_t *written)
     dma_written(device);
     if (status == BLK_OK && type == BLK_IN)
     {
-        size_t offset = 0;
-        for (unsigned i = 1; i + 1 < count; ++i)
-        {
-            if (chain[i].length)
-                memcpy(dma(device, chain[i].address, chain[i].length), buffer + offset,
-                       chain[i].length);
-            offset += chain[i].length;
-        }
+        copy_chain(device, chain, count, buffer, true);
         *written += (uint32_t)total;
         device->reads++;
     }
@@ -175,7 +178,8 @@ void virtio_notify(SimVirtio *device)
                                       VIRTIO_NEEDS_RESET | VIRTIO_FAILED)) !=
                            (VIRTIO_DRIVER_OK | VIRTIO_FEATURES_OK))
         return;
-    uint8_t *avail = dma(device, s->avail, 4 + 2 * s->queue_num);
+    uint8_t *avail = dma(device, s->avail,
+                         VIRTIO_AVAIL_HEADER_SIZE + VIRTIO_AVAIL_ENTRY_SIZE * s->queue_num);
     uint16_t idx = (uint16_t)get_le(avail + 2, 2);
     uint16_t count = (uint16_t)(idx - s->last_avail);
     if (count > s->queue_num)
@@ -186,7 +190,9 @@ void virtio_notify(SimVirtio *device)
     unsigned flags = (unsigned)get_le(avail, 2);
     unsigned heads[VIRTIO_QUEUE_MAX];
     for (unsigned i = 0; i < count; ++i)
-        heads[i] = (unsigned)get_le(avail + 4 + 2 * ((s->last_avail + i) % s->queue_num), 2);
+        heads[i] = (unsigned)get_le(
+            avail + VIRTIO_AVAIL_HEADER_SIZE +
+                VIRTIO_AVAIL_ENTRY_SIZE * ((s->last_avail + i) % s->queue_num), 2);
     for (unsigned i = 0; i < count; ++i)
     {
         uint32_t written;
@@ -195,13 +201,16 @@ void virtio_notify(SimVirtio *device)
             virtio_broken_queue(device);
             return;
         }
-        uint8_t *used = dma(device, s->used, 4 + 8 * s->queue_num);
-        put_le(used + 4 + 8 * (s->used_idx % s->queue_num), 4, heads[i]);
-        put_le(used + 8 + 8 * (s->used_idx % s->queue_num), 4, written);
+        const unsigned entry = s->used_idx % s->queue_num;
+        uint8_t *used = dma(device, s->used,
+                            VIRTIO_USED_HEADER_SIZE + VIRTIO_USED_ENTRY_SIZE * s->queue_num);
+        uint8_t *element = used + VIRTIO_USED_HEADER_SIZE + VIRTIO_USED_ENTRY_SIZE * entry;
+        put_le(element, VIRTIO_USED_ID_SIZE, heads[i]);
+        put_le(element + VIRTIO_USED_ID_SIZE, VIRTIO_USED_ID_SIZE, written);
         s->used_idx++;
         s->last_avail++;
         put_le(used + 2, 2, s->used_idx); /* Publish after data, status and used element. */
-        if (!(flags & 1))
-            s->interrupt_status |= 1;
+        if (!(flags & VIRTIO_AVAIL_F_NO_INTERRUPT))
+            s->interrupt_status |= VIRTIO_INT_QUEUE;
     }
 }

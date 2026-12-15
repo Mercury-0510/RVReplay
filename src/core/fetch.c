@@ -1,5 +1,4 @@
 #include "core_internal.h"
-#include "csr.h"
 #include "mmu.h"
 #include "../utils/trace.h"
 
@@ -13,7 +12,7 @@ void in_core_fetch(INCore *core)
     if (!core->config.unrestricted_fetch && !(pc & 3) &&
         (uint64_t)offset == (uint64_t)core->program_size * 4)
     {
-        core->fetch_done = 1;
+        core->fetch_done = true;
         return;
     }
     core->fetch.has_data = 1;
