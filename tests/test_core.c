@@ -142,6 +142,26 @@ static void test_pmp(void)
     csr_store(&cpu, CSR_PMPADDR0, PMPADDR_MASK);
     run();
     CHECK(core.halted && cpu.priv == PRIV_M && cpu.csr[CSR_MCAUSE] == 5);
+    /* Exercise every NAPOT size, including the top of the address space. */
+    setup_priv(PRIV_S, prog, 32);
+    csr_store(&cpu, CSR_PMPCFG0, PMP_A_NAPOT | PMP_R);
+    for (unsigned k = 0; k <= RISCV_XLEN - 3; ++k)
+    {
+        uint64_t mask = RV_MASK >> (RISCV_XLEN - 3 - k);
+        uint64_t start = RV_MASK ^ mask;
+        csr_store(&cpu, CSR_PMPADDR0, (start >> 2) | (mask >> 3));
+        CHECK(pmp_ok(&cpu, start, 8, PMP_R));
+        CHECK(pmp_ok(&cpu, RV_MASK - 7, 8, PMP_R));
+        CHECK(!pmp_ok(&cpu, RV_MASK - 6, 8, PMP_R));
+        CHECK(!pmp_ok(&cpu, start, 1, PMP_W));
+        if (start)
+            CHECK(!pmp_ok(&cpu, start - 1, 1, PMP_R));
+    }
+    csr_store(&cpu, CSR_PMPADDR0, PMPADDR_MASK);
+    CHECK(pmp_ok(&cpu, 0, 8, PMP_R));
+    csr_store(&cpu, CSR_PMPCFG0, PMP_A_NA4 | PMP_R);
+    CHECK(pmp_ok(&cpu, RV_MASK - 3, 4, PMP_R));
+    CHECK(!pmp_ok(&cpu, RV_MASK - 4, 1, PMP_R));
     cases++;
 
     demo_line("  → OK：M 模式不受限；S 模式未配置取指被拒、配置后放行、越权读写被拒");

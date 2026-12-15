@@ -1,5 +1,6 @@
 #include "mmu.h"
 #include "csr.h"
+#include "pmp.h"
 
 enum
 {
@@ -36,7 +37,7 @@ static int physical_access_ok(const INCore *core, uint64_t pa, unsigned width,
 {
     int bus_access = access == MMU_FETCH ? 2 : access == MMU_LOAD ? 0
                      : access == MMU_STORE ? 1 : 3;
-    return csr_pmp_ok_for_priv(core->simcpu, pa, width, required_permission(access), priv) &&
+    return pmp_ok_for_priv(core->simcpu, pa, width, required_permission(access), priv) &&
            (!core->bus.probe || !core->bus.probe(core->bus.opaque, pa, width, bus_access));
 }
 
@@ -49,7 +50,7 @@ static int pte_access_ok(const INCore *core, uint64_t address, unsigned need)
     /* Atomic-RAM probe excludes MMIO, including side-effecting UART reads. */
     return core->bus.probe &&
            !core->bus.probe(core->bus.opaque, address, 8, 3) &&
-           csr_pmp_ok_for_priv(core->simcpu, address, 8, need, PRIV_S);
+           pmp_ok_for_priv(core->simcpu, address, 8, need, PRIV_S);
 }
 
 static int leaf_permission_ok(uint64_t pte, unsigned priv, uint64_t status, MmuAccess access)

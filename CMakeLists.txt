@@ -22,11 +22,13 @@ function(configure_sim_target target)
 endfunction()
 
 add_library(sim_memory STATIC
+    src/system/image.c
     src/system/memory.c
     src/system/uart.c
     src/system/timer.c
     src/system/plic.c
     src/system/virtio.c
+    src/system/virtio_blk.c
     src/system/loader.c
 )
 configure_sim_target(sim_memory)
@@ -45,11 +47,21 @@ add_library(riscv_core STATIC
     src/core/decode.c
     src/core/execute.c
     src/core/csr.c
+    src/core/pmp.c
 )
+foreach(operation MUL DIV)
+    set(RISCV_${operation}_CYCLES "1" CACHE STRING "Blocking EX cycles for ${operation} instructions")
+    set(latency "${RISCV_${operation}_CYCLES}")
+    if(NOT latency MATCHES "^[1-9][0-9]*$" OR latency GREATER 4294967295)
+        message(FATAL_ERROR "RISCV_${operation}_CYCLES must be a positive 32-bit integer")
+    endif()
+    target_compile_definitions(riscv_core PUBLIC M_EX_${operation}_CYCLES=${latency}u)
+endforeach()
 if(ENABLE_TRACE)
     find_package(ZLIB REQUIRED)
-    target_sources(riscv_core PRIVATE src/utils/trace.c)
-    target_link_libraries(riscv_core PRIVATE ZLIB::ZLIB)
+    find_package(Threads REQUIRED)
+    target_sources(riscv_core PRIVATE src/utils/trace.c src/utils/trace_encoder.c)
+    target_link_libraries(riscv_core PRIVATE ZLIB::ZLIB Threads::Threads)
 endif()
 target_include_directories(riscv_core PUBLIC src)
 # 必须用 $<BOOL:> 把 ON/OFF 转成 1/0：直接写 ${ENABLE_TRACE} 会得到

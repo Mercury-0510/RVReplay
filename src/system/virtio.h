@@ -1,6 +1,7 @@
 #ifndef SIM_VIRTIO_H
 #define SIM_VIRTIO_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,7 +41,7 @@ typedef struct SimVirtio
     size_t ram_size;
     FILE *image;
     uint64_t sectors;
-    int readonly, failed; /* failed is a sticky host I/O error, distinct from bad guest input. */
+    bool readonly, failed; /* failed is a sticky host I/O error, distinct from bad guest input. */
     uint64_t reads, writes, errors, dma_writes;
     void *dma_opaque;
     void (*dma_written)(void *); /* Synchronously invalidate CPU reservations before DMA writes. */

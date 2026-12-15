@@ -1,5 +1,6 @@
 #ifndef SIM_UART_H
 #define SIM_UART_H
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -20,9 +21,9 @@ typedef struct SimUart {
     unsigned head, count;
     int input_fd; /* -1 表示未连接宿主输入 */
     FILE *output; /* 借用流，不负责关闭 */
-    int eof, failed;
+    bool eof, failed;
     uint8_t ier, fcr, lcr, mcr, scr, dll, dlm;
-    int tx_pending; /* THRE interrupt latch; synchronous TX never stalls. */
+    bool tx_pending; /* THRE interrupt latch; synchronous TX never stalls. */
 } SimUart;
 
 void sim_uart_init(SimUart *uart);

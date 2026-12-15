@@ -50,6 +50,8 @@ int csr_next_interrupt(const struct RISCVSIMCPUState *cpu)
 {
     static const unsigned priority[] = {11, 7, 9, 1, 5};
     uint64_t pending = csr_interrupt_pending(cpu) & cpu->csr[CSR_MIE];
+    if (!pending)
+        return -1;
     uint64_t status = cpu->csr[CSR_MSTATUS];
     uint64_t machine = pending & ~cpu->csr[CSR_MIDELEG];
     uint64_t supervisor = pending & cpu->csr[CSR_MIDELEG];
@@ -208,8 +210,7 @@ int csr_access(struct RISCVSIMCPUState *cpu, uint32_t addr, unsigned funct3,
     if (csr_read(cpu, addr, &value))
         return -1;
 
-    int write = (funct3 == CSR_F3_RW || funct3 == CSR_F3_RWI) ? 1 : (rs1_field != 0);
-    if (write)
+    if (csr_writes(funct3, rs1_field))
     {
         if (csr_permitted(addr, cpu->priv, 1))
             return -1;
@@ -226,71 +227,5 @@ int csr_access(struct RISCVSIMCPUState *cpu, uint32_t addr, unsigned funct3,
         csr_store(cpu, addr, next);
     }
     *old = value;
-    return 0;
-}
-
-/* 解析一条 PMP 表项，命中时把 [start, limit) 写回并返回 1。
- * 只实现 TOR、NA4 与 NAPOT 三种地址匹配方式；A=OFF 直接跳过。 */
-static int pmp_entry_range(const struct RISCVSIMCPUState *cpu, unsigned index,
-                           uint64_t *start, uint64_t *limit)
-{
-    uint64_t cfg_reg = cpu->csr[CSR_PMPCFG0 + index / 8];
-    unsigned cfg = (unsigned)((cfg_reg >> ((index % 8) * 8)) & 0xffu);
-    unsigned mode = cfg & PMP_A_MASK;
-    uint64_t address = cpu->csr[CSR_PMPADDR0 + index];
-
-    if (mode == 0)
-        return 0;
-    if (mode == PMP_A_TOR)
-    {
-        *start = index ? (cpu->csr[CSR_PMPADDR0 + index - 1] << 2) : 0;
-        *limit = address << 2;
-        return 1;
-    }
-    if (mode == PMP_A_NA4)
-    {
-        *start = address << 2;
-        *limit = *start + 4;
-        return 1;
-    }
-    /* NAPOT：低位连续 k 个 1 表示大小 2^(k+3)，高位为基址。 */
-    {
-        unsigned k = 0;
-        while (k < RISCV_XLEN - 3 && ((address >> k) & 1u))
-            ++k;
-        uint64_t size = UINT64_C(1) << (k + 3);
-        *start = (address & ~((UINT64_C(1) << k) - 1)) << 2;
-        *limit = *start + size;
-        return 1;
-    }
-}
-
-int csr_pmp_ok(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
-               unsigned need)
-{
-    return csr_pmp_ok_for_priv(cpu, addr, width, need, cpu->priv);
-}
-
-int csr_pmp_ok_for_priv(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
-                        unsigned need, unsigned priv)
-{
-    if (priv == PRIV_M)
-        return 1;
-    if (width == 0 || width > 8)
-        return 0;
-    for (unsigned i = 0; i < 16; ++i)
-    {
-        uint64_t start, limit;
-        if (!pmp_entry_range(cpu, i, &start, &limit))
-            continue;
-        if (addr < start || addr > limit)
-            continue;
-        if ((uint64_t)width > limit - addr)
-            continue;
-        uint64_t cfg_reg = cpu->csr[CSR_PMPCFG0 + i / 8];
-        unsigned cfg = (unsigned)((cfg_reg >> ((i % 8) * 8)) & 0xffu);
-        return (cfg & need) == need;
-    }
-    /* 没有任何匹配表项：S/U 模式默认拒绝。 */
     return 0;
 }

@@ -137,6 +137,9 @@ static void test_registers_and_negotiation(void)
     CHECK(read_bus(SIM_VIRTIO_BASE + 0x100, 8) == 8);
     CHECK(read_bus(SIM_VIRTIO_BASE + 0x100, 1) == 8);
     CHECK(read_bus(SIM_VIRTIO_BASE + 0x104, 4) == 0);
+    CHECK(read_bus(SIM_VIRTIO_BASE + 0x10c, 4) == VIRTIO_QUEUE_MAX - 2);
+    CHECK(read_bus(SIM_VIRTIO_BASE + 0x10f, 1) == 0);
+    CHECK(bus.probe(bus.opaque, SIM_VIRTIO_BASE + 0x110, 1, 0) != 0);
     CHECK(bus.probe(bus.opaque, SIM_VIRTIO_BASE, 8, 0) != 0);
     CHECK(bus.probe(bus.opaque, SIM_VIRTIO_BASE + 1, 4, 0) != 0);
     CHECK(bus.probe(bus.opaque, SIM_VIRTIO_BASE + 0x050, 4, 2) != 0);

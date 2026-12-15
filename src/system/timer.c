@@ -10,6 +10,16 @@ int sim_timer_init(SimTimer *timer, uint32_t cycles_per_tick)
 
 void sim_timer_advance(SimTimer *timer, uint64_t cycles)
 {
+    /* The machine advances even on stalls. Avoid division on this hot path. */
+    if (cycles == 1)
+    {
+        if (++timer->remainder == timer->cycles_per_tick)
+        {
+            timer->remainder = 0;
+            ++timer->mtime;
+        }
+        return;
+    }
     /* 先除后加，避免 cycles + remainder 在大批量推进时溢出。 */
     uint64_t remainder = cycles % timer->cycles_per_tick + timer->remainder;
     timer->mtime += cycles / timer->cycles_per_tick + remainder / timer->cycles_per_tick;

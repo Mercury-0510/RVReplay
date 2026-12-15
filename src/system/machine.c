@@ -21,23 +21,35 @@ static void throttle_wait(uint64_t cps)
     unsigned ms = (unsigned)(1000u / cps);
     Sleep(ms ? ms : 1u);
 #else
-    struct timespec req;
-    req.tv_sec = 0;
-    req.tv_nsec = (long)(1000000000ULL / cps);
-    if (req.tv_nsec < 1)
-        req.tv_nsec = 1;
+    const uint64_t ns = 1000000000ULL / cps;
+    const struct timespec req = {
+        .tv_sec = (time_t)(ns / 1000000000ULL),
+        .tv_nsec = ns ? (long)(ns % 1000000000ULL) : 1,
+    };
     (void)nanosleep(&req, NULL);
 #endif
+}
+
+static void update_level(SimPlic *plic, unsigned source, int level)
+{
+    /* Completion requeues a level that is still asserted inside the PLIC. */
+    if (level != !!(plic->level & (UINT32_C(1) << source)))
+        sim_plic_set_level(plic, source, level);
 }
 
 static uint64_t machine_interrupt_pending(void *opaque)
 {
     SimMemory *memory = opaque;
-    sim_plic_set_level(&memory->plic, SIM_PLIC_UART_IRQ, sim_uart_irq(&memory->uart));
-    sim_plic_set_level(&memory->plic, SIM_PLIC_VIRTIO_IRQ, sim_virtio_irq(&memory->disk));
-    return (sim_timer_pending(&memory->timer) ? MIP_MTIP : 0) |
-           (sim_plic_pending(&memory->plic, 0) ? MIP_MEIP : 0) |
-           (sim_plic_pending(&memory->plic, 1) ? MIP_SEIP : 0);
+    SimPlic *plic = &memory->plic;
+    update_level(plic, SIM_PLIC_UART_IRQ, sim_uart_irq(&memory->uart));
+    update_level(plic, SIM_PLIC_VIRTIO_IRQ, sim_virtio_irq(&memory->disk));
+    uint64_t lines = sim_timer_pending(&memory->timer) ? MIP_MTIP : 0;
+    if (plic->pending)
+    {
+        if (sim_plic_pending(plic, 0)) lines |= MIP_MEIP;
+        if (sim_plic_pending(plic, 1)) lines |= MIP_SEIP;
+    }
+    return lines;
 }
 
 static uint64_t machine_time(void *opaque)
@@ -69,26 +81,31 @@ void sim_machine_init(SimMachine *machine, SimMemory *memory, const SimMachineSe
     });
 }
 
-void sim_machine_step(SimMachine *machine)
+static int machine_cycle(SimMachine *machine)
 {
-    if (in_core_finished(&machine->core))
-        return;
     /* 停顿也计时；宿主机运行速度不影响设备时间。 */
     /* 限速演示时每拍都检查串口输入，保证键盘输入能及时被 CPU 看到。 */
     if (machine->throttle || (machine->cpu.clock & 255u) == 0)
         sim_uart_poll(&machine->memory->uart);
     sim_timer_advance(&machine->memory->timer, 1);
-    in_core_run(&machine->core, 1);
+    return in_core_step(&machine->core);
+}
+
+void sim_machine_step(SimMachine *machine)
+{
+    if (!in_core_finished(&machine->core))
+        machine_cycle(machine);
 }
 
 SimMachineResult sim_machine_run(SimMachine *machine, uint64_t cycles)
 {
-    for (uint64_t i = 0; i < cycles && !in_core_finished(&machine->core); ++i)
+    int finished = in_core_finished(&machine->core);
+    for (uint64_t i = 0; i < cycles && !finished; ++i)
     {
-        sim_machine_step(machine);
+        finished = machine_cycle(machine);
         throttle_wait(machine->throttle);
     }
     if (machine->cpu.trapped)
         return SIM_MACHINE_TRAP;
-    return in_core_finished(&machine->core) ? SIM_MACHINE_COMPLETE : SIM_MACHINE_TIMEOUT;
+    return finished ? SIM_MACHINE_COMPLETE : SIM_MACHINE_TIMEOUT;
 }

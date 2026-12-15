@@ -29,7 +29,7 @@ static OperandSource read_operand(const INCore *core, unsigned reg, int used, ui
         unsigned op = core->execute.latch.insn & OPCODE_MASK;
         if (result_in_wb(op) || op == OPCODE_AMO)
             return OPERAND_WAIT;
-        *value = core->next_memory.latch.result;
+        *value = core->execute.latch.result;
         return OPERAND_FORWARDED;
     }
     if (used && pending(&core->memory, reg))
@@ -37,7 +37,7 @@ static OperandSource read_operand(const INCore *core, unsigned reg, int used, ui
         /* WB runs before the next EX cycle and may trap before the consumer executes. */
         if (result_in_wb(core->memory.latch.insn & OPCODE_MASK))
             return OPERAND_WB;
-        *value = core->next_commit.latch.result;
+        *value = core->memory.latch.result;
         return OPERAND_FORWARDED;
     }
     *value = reg ? rv_word(core->simcpu->regs[reg]) : 0;
@@ -48,26 +48,24 @@ void in_core_decode(INCore *core)
 {
     if (!core->decode.has_data)
         return;
-    CPUStage out = core->decode;
-    InsnLatch *l = &out.latch;
-    uint32_t i = l->insn;
+    InsnLatch *l = &core->decode.latch;
+    const uint32_t i = l->insn;
 
-    unsigned op = i & OPCODE_MASK, f3 = (i >> 12) & 7, f7 = i >> 25;
+    const unsigned op = i & OPCODE_MASK;
+    const unsigned f3 = insn_funct3(i);
+    const unsigned f7 = insn_funct7(i);
     int use1 = 0, use2 = 0, legal = 1;
-    l->rd = (i >> 7) & 31;
-    l->rs1 = (i >> 15) & 31;
-    l->rs2 = (i >> 20) & 31;
-    if (l->exception)
-    {
-        core->next_execute = out;
+    l->rd = (uint8_t)insn_rd(i);
+    l->rs1 = (uint8_t)insn_rs1(i);
+    l->rs2 = (uint8_t)insn_rs2(i);
+    if (l->has_exception)
         return;
-    }
     switch (op)
     {
     case OPCODE_LUI:
     case OPCODE_AUIPC:
         l->writes_rd = 1;
-        l->imm = rv_sext(i & 0xfffff000u, 32);
+        l->imm = rv_u_imm(i);
         break;
     case OPCODE_JAL:
         l->writes_rd = 1;
@@ -75,7 +73,7 @@ void in_core_decode(INCore *core)
         break;
     case OPCODE_JALR:
         use1 = l->writes_rd = 1;
-        l->imm = rv_sext(i >> 20, 12);
+        l->imm = rv_i_imm(i);
         legal = f3 == 0;
         break;
     case OPCODE_BRANCH:
@@ -85,18 +83,18 @@ void in_core_decode(INCore *core)
         break;
     case OPCODE_LOAD:
         use1 = l->writes_rd = 1;
-        l->imm = rv_sext(i >> 20, 12);
+        l->imm = rv_i_imm(i);
         legal = f3 <= 2 || f3 == 4 || f3 == 5 || (RISCV_XLEN == 64 && (f3 == 3 || f3 == 6));
         break;
     case OPCODE_STORE:
         use1 = use2 = 1;
 
-        l->imm = rv_sext(((i >> 25) << 5) | ((i >> 7) & 31), 12);
+        l->imm = rv_s_imm(i);
         legal = f3 <= (RISCV_XLEN == 64 ? 3u : 2u);
         break;
     case OPCODE_OP_IMM:
         use1 = l->writes_rd = 1;
-        l->imm = rv_sext(i >> 20, 12);
+        l->imm = rv_i_imm(i);
 
         if (f3 == 1)
             legal = RISCV_XLEN == 64 ? (f7 >> 1) == 0 : f7 == 0;
@@ -110,7 +108,7 @@ void in_core_decode(INCore *core)
         break;
     case OPCODE_OP_IMM_32:
         use1 = l->writes_rd = 1;
-        l->imm = rv_sext(i >> 20, 12);
+        l->imm = rv_i_imm(i);
         legal = RISCV_XLEN == 64 && (f3 == 0 || (f3 == 1 && f7 == 0) ||
                 (f3 == 5 && (f7 == 0 || f7 == 0x20)));
         break;
@@ -123,22 +121,22 @@ void in_core_decode(INCore *core)
     case OPCODE_AMO:
         use1 = use2 = l->writes_rd = 1;
 
-        switch (i >> 27)
+        switch (insn_amo_op(i))
         {
-        case 0x02:
+        case AMO_OP_LR:
             use2 = 0;
             legal = (f3 == 2 || (RISCV_XLEN == 64 && f3 == 3)) && l->rs2 == 0;
             break;
-        case 0x03:
-        case 0x00:
-        case 0x01:
-        case 0x04:
-        case 0x08:
-        case 0x0c:
-        case 0x10:
-        case 0x14:
-        case 0x18:
-        case 0x1c:
+        case AMO_OP_SC:
+        case AMO_OP_SWAP:
+        case AMO_OP_ADD:
+        case AMO_OP_XOR:
+        case AMO_OP_OR:
+        case AMO_OP_AND:
+        case AMO_OP_MIN:
+        case AMO_OP_MAX:
+        case AMO_OP_MINU:
+        case AMO_OP_MAXU:
             legal = f3 == 2 || (RISCV_XLEN == 64 && f3 == 3);
             break;
         default:
@@ -153,14 +151,13 @@ void in_core_decode(INCore *core)
         {
             if (i == INSN_ECALL)
             {
-                /* ECALL 的陷阱原因码取决于发起时的特权级：U=8、S=9、M=11。
-                 * 级间锁存器里的异常码统一为 cause+1。 */
-                unsigned cause = core->simcpu->priv == PRIV_M ? 11u
-                               : core->simcpu->priv == PRIV_S ? 9u : 8u;
-                l->exception = (int)cause + 1;
+                /* ECALL 的陷阱原因码取决于发起时的特权级：U=8、S=9、M=11。 */
+                const unsigned cause = core->simcpu->priv == PRIV_M ? EXC_ECALL_M
+                                     : core->simcpu->priv == PRIV_S ? EXC_ECALL_S : EXC_ECALL_U;
+                latch_set_exception(l, cause);
             }
             else if (i == INSN_EBREAK)
-                l->exception = 4;
+                latch_set_exception(l, EXC_BREAKPOINT);
             else if ((i & SFENCE_VMA_MASK) == INSN_SFENCE_VMA)
                 use1 = use2 = 1;
             else if (i != INSN_MRET && i != INSN_SRET && i != INSN_WFI)
@@ -170,7 +167,7 @@ void in_core_decode(INCore *core)
         }
         else if (f3 != 4)
         {
-            l->csr_addr = i >> 20;
+            l->csr_addr = (uint16_t)(i >> 20);
             l->writes_rd = 1;
             use1 = f3 <= 3;
         }
@@ -182,21 +179,24 @@ void in_core_decode(INCore *core)
     }
     if (!legal)
     {
-        l->exception = 3;
+        latch_set_exception(l, EXC_ILLEGAL_INSN);
         l->tval = i;
     }
 
-    OperandSource src1 = read_operand(core, l->rs1, use1 && !l->exception, &l->rs1_value);
-    OperandSource src2 = read_operand(core, l->rs2, use2 && !l->exception, &l->rs2_value);
+    /* Decode fields are invariant on a retry. Publish operand values only
+     * when both are ready, since a stall can change the forwarding sources. */
+    uint64_t a = 0, b = 0;
+    const OperandSource src1 = read_operand(core, l->rs1, use1 && !l->has_exception, &a);
+    const OperandSource src2 = read_operand(core, l->rs2, use2 && !l->has_exception, &b);
     if (src1 == OPERAND_WAIT || src2 == OPERAND_WAIT)
     {
-        core->stalled = 1;
+        core->stalled = true;
         core->stats.stalls++;
-        core->next_decode = core->decode;
         return;
     }
+    l->rs1_value = a;
+    l->rs2_value = b;
     l->rs1_from_wb = src1 == OPERAND_WB;
     l->rs2_from_wb = src2 == OPERAND_WB;
     core->stats.forwarded_operands += (src1 != OPERAND_REGISTER) + (src2 != OPERAND_REGISTER);
-    core->next_execute = out;
 }

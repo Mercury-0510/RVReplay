@@ -569,6 +569,59 @@ class SimulatorTests(unittest.TestCase):
         self.assertTrue(events)
         self.assertTrue(all(int(event['pc'], 0) == 0x80000000 for event in events))
 
+    def test_blocking_amo_across_trace_blocks(self):
+        if not self.trace_enabled:
+            self.skipTest('ENABLE_TRACE=OFF')
+        # The two MEM waits straddle the 4096-row boundary. WB drains once,
+        # while both younger instructions stay put and IF remains empty.
+        program = [0x00000013] * 4090 + [
+            0x00000097,  # auipc x1, 0
+            0x00100113,  # addi x2, x0, 1
+            0x0020a1af,  # amoadd.w x3, x2, (x1)
+            0x00400213,  # addi x4, x0, 4
+            0x00118293,  # addi x5, x3, 1
+            0xfff00313,  # addi x6, x0, -1
+        ]
+        output = self.directory / 'amo.rvt'
+        self.run_sim(self.raw(program), '--trace', output)
+        frames = list(read_frames(output))
+        self.assertEqual(len(frames), len(program) + 6)
+        waits = [f for f in frames if f['control']['stall'] == 'MEM']
+        self.assertEqual([f['cycle'] for f in waits], [4096, 4097])
+        for frame in waits:
+            stages = frame['stages']
+            self.assertIsNone(stages['IF'])
+            for name, index, state in [('ID', 4094, 'held'), ('EX', 4093, 'held'),
+                                       ('MEM', 4092, 'waiting')]:
+                self.assertEqual(stages[name]['state'], state)
+                self.assertEqual(int(stages[name]['insn'], 0), program[index])
+        self.assertEqual(waits[0]['events'][0]['rd'], 2)
+        self.assertIsNone(waits[1]['stages']['WB'])
+        self.assertIsNone(frames[4097]['stages']['WB'])
+        events = [event for frame in frames[4095:] for event in frame['events']]
+        self.assertEqual([e['rd'] for e in events], [2, 3, 4, 5, 6])
+        self.assertEqual([int(e['wdata'], 0) for e in events], [1, 0x97, 4, 0x98, (1 << XLEN) - 1])
+        self.assertEqual(int(events[1]['mem_wdata'], 0), 0x98)
+        self.assertEqual(frames[-1]['retired'], len(program))
+
+    def test_amo_holds_younger_decode_fault(self):
+        if not self.trace_enabled:
+            self.skipTest('ENABLE_TRACE=OFF')
+        output = self.directory / 'blocked-fault.rvt'
+        program = [0x00000097, 0x0020a1af, 0xffffffff, 0x00100213]
+        self.run_sim(self.raw(program), '--trace', output, code=1)
+        frames = list(read_frames(output))
+        self.assertEqual([f['control']['flush'] for f in frames[-6:]],
+                         ['ID', 'ID', 'ID', 'EX', 'MEM', 'WB'])
+        for frame in frames[-5:-3]:
+            self.assertEqual(frame['control']['stall'], 'MEM')
+            self.assertEqual(frame['stages']['EX']['state'], 'held')
+            self.assertEqual(frame['stages']['EX']['cause'], 2)
+            self.assertIsNone(frame['stages']['ID'])
+        self.assertEqual(frames[-2]['events'][0]['rd'], 3)
+        self.assertEqual(frames[-1]['retired'], 2)
+        self.assertEqual(frames[-1]['events'][0]['type'], 'trap')
+
     def test_branch_prediction_trace(self):
         if not self.trace_enabled:
             self.skipTest('ENABLE_TRACE=OFF')

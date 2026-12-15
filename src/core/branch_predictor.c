@@ -42,8 +42,7 @@ uint64_t branch_predict_next(const BranchPredictor *predictor, BranchPredictionM
         offset = rv_jal_offset(insn);
         break;
     case OPCODE_BRANCH: {
-        unsigned funct3 = (insn >> 12) & 7;
-        if (!rv_valid_branch_funct3(funct3) || !predict_taken(predictor, mode, pc, insn))
+        if (!rv_valid_branch_funct3(insn_funct3(insn)) || !predict_taken(predictor, mode, pc, insn))
             return fall_through;
         offset = rv_branch_offset(insn);
         break;

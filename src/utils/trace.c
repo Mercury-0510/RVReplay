@@ -1,54 +1,32 @@
-/* RVT2 encodes cycle records in columnar blocks inside a gzip stream. */
+/* RVT2 writer: captures cycle frames and encodes them asynchronously. */
 #include "trace.h"
+#include "trace_encoder.h"
 #include "../core/core_internal.h"
 #include "../core/cpu_state.h"
 #include "../core/csr.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zlib.h>
+#include <threads.h>
 
-enum
-{
-    FETCH_PC, NEXT_PC, FLAGS, TIME, IRQ_LINES, TLB_GENERATION,
-    RESERVATION_PA, RESERVATION_WIDTH, EVENT, WRITE_VALUE, STORE_VALUE,
-    STAGES
-};
-
-enum
-{
-    ST_STATE, ST_PC, ST_INSN, ST_CAUSE, ST_TVAL,
-    ST_RS1, ST_RS2, ST_IMM, ST_RD, ST_CSR, ST_RESULT, ST_EX_CYCLES,
-    ST_VA, ST_PA, ST_FIELDS
-};
-
-enum
-{
-    CSR_START = STAGES + 5 * ST_FIELDS,
-    CSR_COUNT = 21,
-    EX_PREDICTED_PC = CSR_START + CSR_COUNT,
-    EX_ACTUAL_PC,
-    FRAME_FIELDS,
-    BLOCK_CYCLES = 4096
-};
-
-enum StageState { ADVANCE = 1, WAITING, HELD, FLUSHED, RETIRED, TRAP };
-enum StageFields { LATCH_ONLY, OPERANDS, EXECUTION, ADDRESSES };
-enum ColumnMode { ZERO, XOR, DELTA };
+enum { TRACE_BUFFERS = 2 };
 
 struct TraceWriter
 {
     gzFile file;
-    int failed;
+    atomic_int failed;
+    mtx_t mutex;
+    cnd_t ready;
+    cnd_t free_slots;
+    thrd_t thread;
+    unsigned produced, consumed;
     unsigned count;
-    uint64_t frames[BLOCK_CYCLES][FRAME_FIELDS];
+    int closing;
+    TraceBuffer buffers[TRACE_BUFFERS];
 };
 
-static void write_bytes(TraceWriter *trace, const void *data, unsigned size)
-{
-    if (!trace->failed && gzwrite(trace->file, data, size) != (int)size)
-        trace->failed = 1;
-}
+static int trace_writer_main(void *argument);
 
 TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction)
 {
@@ -64,95 +42,104 @@ TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction
         errno = error ? error : ENOMEM;
         return NULL;
     }
-    trace->failed = 0;
-    trace->count = 0;
+    atomic_init(&trace->failed, 0);
+    trace->produced = trace->consumed = trace->count = 0;
+    trace->closing = 0;
     (void)gzbuffer(trace->file, 65536);
     const uint8_t header[] = {'R', 'V', 'T', '2', RISCV_XLEN, (uint8_t)branch_prediction};
-    write_bytes(trace, header, sizeof(header));
+    if (trace_write_bytes(trace->file, header, sizeof(header)))
+        atomic_store_explicit(&trace->failed, 1, memory_order_relaxed);
+
+    if (mtx_init(&trace->mutex, mtx_plain) != thrd_success)
+        goto fail_sync;
+    if (cnd_init(&trace->ready) != thrd_success)
+        goto fail_ready;
+    if (cnd_init(&trace->free_slots) != thrd_success)
+        goto fail_free_slots;
+    if (thrd_create(&trace->thread, trace_writer_main, trace) != thrd_success)
+        goto fail_thread;
     return trace;
+
+fail_thread:
+    cnd_destroy(&trace->free_slots);
+fail_free_slots:
+    cnd_destroy(&trace->ready);
+fail_ready:
+    mtx_destroy(&trace->mutex);
+fail_sync:
+    gzclose(trace->file);
+    free(trace);
+    errno = ENOMEM;
+    return NULL;
 }
 
 int trace_failed(const TraceWriter *trace)
 {
-    return trace && trace->failed;
+    return trace && atomic_load_explicit(&trace->failed, memory_order_relaxed);
 }
 
-static uint64_t zigzag_delta(uint64_t value, uint64_t previous)
+static int trace_writer_main(void *argument)
 {
-    const uint64_t delta = value - previous;
-    return (delta << 1) ^ (UINT64_C(0) - (delta >> 63));
-}
-
-static unsigned varint_size(uint64_t word)
-{
-    unsigned bytes = 1;
-    for (; word >= 128; word >>= 7) ++bytes;
-    return bytes;
-}
-
-static uint8_t *put_varint(uint8_t *out, uint64_t word)
-{
-    for (; word >= 128; word >>= 7)
-        *out++ = (uint8_t)(word | 128);
-    *out++ = (uint8_t)word;
-    return out;
-}
-
-static enum ColumnMode column_mode(const TraceWriter *trace, unsigned field)
-{
-    uint64_t previous = 0;
-    uint64_t nonzero = 0;
-    unsigned xor_size = 0;
-    unsigned delta_size = 0;
-    for (unsigned row = 0; row < trace->count; ++row)
+    TraceWriter *trace = argument;
+    int failed = atomic_load_explicit(&trace->failed, memory_order_relaxed);
+    for (;;)
     {
-        const uint64_t value = trace->frames[row][field];
-        nonzero |= value;
-        xor_size += varint_size(value ^ previous);
-        delta_size += varint_size(zigzag_delta(value, previous));
-        previous = value;
-    }
-    if (!nonzero) return ZERO;
-    return delta_size < xor_size ? DELTA : XOR;
-}
-
-static void write_block(TraceWriter *trace)
-{
-    uint8_t header[2 + (FRAME_FIELDS + 3) / 4] = {
-        (uint8_t)trace->count, (uint8_t)(trace->count >> 8)
-    };
-    enum ColumnMode modes[FRAME_FIELDS];
-    for (unsigned field = 0; field < FRAME_FIELDS; ++field)
-    {
-        modes[field] = column_mode(trace, field);
-        header[2 + field / 4] |= (uint8_t)(modes[field] << (2 * (field % 4)));
-    }
-    write_bytes(trace, header, sizeof(header));
-
-    uint8_t column[BLOCK_CYCLES * 10];
-    for (unsigned field = 0; field < FRAME_FIELDS && !trace->failed; ++field)
-    {
-        if (modes[field] == ZERO) continue;
-        uint8_t *out = column;
-        uint64_t previous = 0;
-        for (unsigned row = 0; row < trace->count; ++row)
+        mtx_lock(&trace->mutex);
+        while (trace->consumed == trace->produced && !trace->closing)
+            cnd_wait(&trace->ready, &trace->mutex);
+        if (trace->consumed == trace->produced)
         {
-            const uint64_t value = trace->frames[row][field];
-            out = put_varint(out, modes[field] == XOR ? value ^ previous : zigzag_delta(value, previous));
-            previous = value;
+            mtx_unlock(&trace->mutex);
+            break;
         }
-        write_bytes(trace, column, (unsigned)(out - column));
+        const unsigned index = trace->consumed % TRACE_BUFFERS;
+        const TraceBuffer *buffer = &trace->buffers[index];
+        mtx_unlock(&trace->mutex);
+
+        if (!failed && trace_encode_block(trace->file, buffer))
+            failed = 1;
+
+        mtx_lock(&trace->mutex);
+        trace->consumed++;
+        cnd_signal(&trace->free_slots);
+        mtx_unlock(&trace->mutex);
     }
-    trace->count = 0;
+    if (!failed)
+    {
+        const uint8_t end[] = {0, 0};
+        if (trace_write_bytes(trace->file, end, sizeof(end)))
+            failed = 1;
+    }
+    if (gzclose(trace->file) != Z_OK)
+        failed = 1;
+    if (failed)
+        atomic_store_explicit(&trace->failed, 1, memory_order_relaxed);
+    return failed;
 }
 
 int trace_close(TraceWriter *trace)
 {
     if (!trace) return 0;
-    if (trace->count && !trace->failed) write_block(trace);
-    const uint8_t end[] = {0, 0};
-    write_bytes(trace, end, sizeof(end));
-    const int failed = gzclose(trace->file) != Z_OK || trace->failed;
+    mtx_lock(&trace->mutex);
+    if (trace->count && !atomic_load_explicit(&trace->failed, memory_order_relaxed))
+    {
+        const unsigned index = trace->produced % TRACE_BUFFERS;
+        trace->buffers[index].count = trace->count;
+        trace->count = 0;
+        trace->produced++;
+        cnd_signal(&trace->ready);
+    }
+    trace->closing = 1;
+    cnd_signal(&trace->ready);
+    mtx_unlock(&trace->mutex);
+
+    int failed = 0;
+    if (thrd_join(trace->thread, &failed) != thrd_success)
+        failed = 1;
+    mtx_destroy(&trace->mutex);
+    cnd_destroy(&trace->ready);
+    cnd_destroy(&trace->free_slots);
+    failed = failed || atomic_load_explicit(&trace->failed, memory_order_relaxed);
     free(trace);
     return failed;
 }
@@ -171,9 +158,9 @@ static void capture_stage(uint64_t *out, const CPUStage *stage, enum StageState 
     out[ST_STATE] = state;
     out[ST_PC] = rv_word(l->pc);
     out[ST_INSN] = l->insn;
-    if (l->exception)
+    if (l->has_exception)
     {
-        out[ST_CAUSE] = l->exception; /* Architectural cause + 1, with zero meaning no exception. */
+        out[ST_CAUSE] = (uint64_t)l->exception_cause + 1; /* RVT2 stores cause + 1. */
         out[ST_TVAL] = rv_word(l->tval);
         if (state == TRAP && is_memory_instruction(l->insn)) out[ST_VA] = l->mem_addr;
     }
@@ -183,7 +170,7 @@ static void capture_stage(uint64_t *out, const CPUStage *stage, enum StageState 
         out[ST_RS2] = rv_word(l->rs2_value);
         out[ST_IMM] = rv_word(l->imm);
         if (l->writes_rd) out[ST_RD] = l->rd;
-        if ((l->insn & OPCODE_MASK) == OPCODE_SYSTEM && ((l->insn >> 12) & 7))
+        if ((l->insn & OPCODE_MASK) == OPCODE_SYSTEM && insn_funct3(l->insn))
             out[ST_CSR] = l->csr_addr;
         if (fields == EXECUTION)
         {
@@ -200,12 +187,14 @@ static void capture_stage(uint64_t *out, const CPUStage *stage, enum StageState 
 
 static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt, unsigned irq_priv)
 {
-    if (interrupt >= 0) out[EVENT] = ((unsigned)(interrupt + 1) << 9) | (irq_priv << 16);
+    if (interrupt >= 0)
+        out[EVENT] = ((unsigned)(interrupt + 1) << EVENT_IRQ_SHIFT) |
+                     ((unsigned)irq_priv << EVENT_IRQ_PRIV_SHIFT);
     const InsnLatch *l = &commit->latch;
-    if (!commit->has_data || l->exception) return;
+    if (!commit->has_data || l->has_exception) return;
     if (l->writes_rd && l->rd)
     {
-        out[EVENT] |= l->rd;
+        out[EVENT] |= (uint64_t)l->rd & EVENT_RD_MASK;
         out[WRITE_VALUE] = l->result;
     }
 
@@ -213,17 +202,20 @@ static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt,
     if (op == OPCODE_BRANCH)
     {
         const bool missed = rv_control_next_pc(l, l->branch_taken) != l->predicted_pc;
-        out[EVENT] |= (1u << 18) | ((unsigned)missed << 19) | ((unsigned)l->branch_taken << 20) |
-                      ((unsigned)l->counter_before << 21) | ((unsigned)l->counter_after << 23);
+        out[EVENT] |= (1u << EVENT_BRANCH_SHIFT) |
+                      ((unsigned)missed << EVENT_BRANCH_MISS_SHIFT) |
+                      ((unsigned)l->branch_taken << EVENT_BRANCH_TAKEN_SHIFT) |
+                      ((unsigned)l->counter_before << EVENT_COUNTER_BEFORE_SHIFT) |
+                      ((unsigned)l->counter_after << EVENT_COUNTER_AFTER_SHIFT);
     }
-    const unsigned atomic_op = l->insn >> 27;
+    const unsigned atomic_op = insn_amo_op(l->insn);
     unsigned width = 0;
-    if (op == OPCODE_STORE) width = 1u << ((l->insn >> 12) & 3);
-    if (op == OPCODE_AMO && atomic_op != 2 && (atomic_op != 3 || !l->result))
-        width = 1u << ((l->insn >> 12) & 7);
+    if (op == OPCODE_STORE) width = rv_insn_width(l->insn);
+    if (op == OPCODE_AMO && atomic_op != AMO_OP_LR && (atomic_op != AMO_OP_SC || !l->result))
+        width = rv_insn_width(l->insn);
     if (width)
     {
-        out[EVENT] |= width << 5;
+        out[EVENT] |= width << EVENT_WIDTH_SHIFT;
         const uint64_t value = op == OPCODE_AMO ? l->mem_value : l->rs2_value;
         out[STORE_VALUE] = width < 8 ? value & ((UINT64_C(1) << (width * 8)) - 1) : value;
     }
@@ -231,10 +223,10 @@ static void capture_events(uint64_t *out, const CPUStage *commit, int interrupt,
 
 static bool has_control_transfer(const CPUStage *stage)
 {
-    if (!stage || !stage->has_data || stage->latch.exception)
+    if (!stage || !stage->has_data || stage->latch.has_exception)
         return false;
     const uint32_t insn = stage->latch.insn;
-    const unsigned funct3 = (insn >> 12) & 7;
+    const unsigned funct3 = insn_funct3(insn);
     switch (insn & OPCODE_MASK)
     {
     case OPCODE_BRANCH: return rv_valid_branch_funct3(funct3);
@@ -247,15 +239,18 @@ static bool has_control_transfer(const CPUStage *stage)
 static void capture_prediction(uint64_t *out, const CPUStage *fetch, const CPUStage *execute)
 {
     if (has_control_transfer(fetch))
-        out[FLAGS] |= (1u << 21) | ((unsigned)fetch->latch.prediction_counter << 17);
+        out[FLAGS] |= (1u << FLAGS_IF_FLOW_SHIFT) |
+                      ((unsigned)fetch->latch.prediction_counter << FLAGS_IF_COUNTER_SHIFT);
     if (!has_control_transfer(execute))
         return;
 
     const InsnLatch *l = &execute->latch;
     const uint64_t actual_pc = rv_control_next_pc(l, l->branch_taken);
     const bool branch_missed = (l->insn & OPCODE_MASK) == OPCODE_BRANCH && actual_pc != l->predicted_pc;
-    out[FLAGS] |= (1u << 14) | ((unsigned)l->branch_taken << 15) | ((unsigned)branch_missed << 16) |
-                  ((unsigned)l->prediction_counter << 19);
+    out[FLAGS] |= (1u << FLAGS_EX_RESOLVED_SHIFT) |
+                  ((unsigned)l->branch_taken << FLAGS_EX_TAKEN_SHIFT) |
+                  ((unsigned)branch_missed << FLAGS_EX_MISS_SHIFT) |
+                  ((unsigned)l->prediction_counter << FLAGS_EX_COUNTER_SHIFT);
     out[EX_PREDICTED_PC] = l->predicted_pc;
     out[EX_ACTUAL_PC] = actual_pc;
 }
@@ -288,48 +283,58 @@ static void capture_control(uint64_t *out, const RISCVSIMCPUState *cpu)
 }
 
 void trace_cycle(const INCore *core, uint64_t fetch_pc, unsigned priv,
-                 int control_flush, int interrupt, unsigned irq_priv)
+                 PipelineFlush flush, int interrupt, unsigned irq_priv)
 {
     TraceWriter *trace = core->trace;
-    if (trace->failed) return;
-    uint64_t *out = trace->frames[trace->count++];
-    memset(out, 0, sizeof(trace->frames[0]));
+    if (atomic_load_explicit(&trace->failed, memory_order_relaxed)) return;
+    if (trace->count == 0)
+    {
+        mtx_lock(&trace->mutex);
+        while (trace->produced - trace->consumed >= TRACE_BUFFERS)
+            cnd_wait(&trace->free_slots, &trace->mutex);
+        mtx_unlock(&trace->mutex);
+    }
+    TraceBuffer *buffer = &trace->buffers[trace->produced % TRACE_BUFFERS];
+    uint64_t *out = buffer->frames[trace->count++];
+    memset(out, 0, sizeof(buffer->frames[0]));
 
-    const int hold_id = core->memory_stalled || core->execute_stalled || core->stalled;
-    const int issue = !hold_id && core->next_execute.has_data;
-    const int mem_advance = core->next_commit.has_data;
-    const int ex_advance = core->next_memory.has_data && !core->memory_stalled;
-    const unsigned redirect = core->redirected ? 1 : control_flush && !core->halted ? 2 : 0;
+    const bool hold_ex = core->memory_stalled;
+    const bool hold_id = hold_ex || core->execute_stalled;
+    const bool issue = !hold_id && !core->stalled && flush < FLUSH_EX;
+    const bool execute = !hold_ex && flush < FLUSH_MEM;
+    const unsigned redirect = core->redirected ? 1 : flush == FLUSH_WB && !core->halted ? 2 : 0;
     const unsigned stall = core->memory_stalled ? 3 : core->execute_stalled ? 2 :
                            core->stalled ? 1 : core->irq_draining ? 4 : 0;
-    const unsigned flush = control_flush ? 4 : core->next_commit.latch.exception ? 3 :
-                           core->next_memory.latch.exception || core->redirected ? 2 :
-                           core->next_execute.latch.exception ? 1 : 0;
 
     out[FETCH_PC] = rv_word(fetch_pc);
     out[NEXT_PC] = rv_word(core->fetch_pc);
-    out[FLAGS] = priv | (redirect << 2) | ((unsigned)!!core->halted << 4) |
-                 ((unsigned)!!core->irq_draining << 5) | (stall << 6) | (flush << 9) |
-                 ((unsigned)core->simcpu->priv << 12);
-    /* IF data is next_decode when the old ID latch has not been held. */
-    const CPUStage *fetched = hold_id ? NULL : &core->next_decode;
-    capture_prediction(out, fetched, ex_advance ? &core->next_memory : NULL);
-    capture_stage(out + STAGES, fetched, ADVANCE, LATCH_ONLY);
-    capture_stage(out + STAGES + ST_FIELDS, issue ? &core->next_execute : &core->decode,
+    out[FLAGS] = priv | (redirect << FLAGS_REDIRECT_SHIFT) |
+                 ((unsigned)core->halted << FLAGS_HALTED_SHIFT) |
+                 ((unsigned)core->irq_draining << FLAGS_IRQ_DRAINING_SHIFT) |
+                 (stall << FLAGS_STALL_SHIFT) | ((unsigned)flush << FLAGS_FLUSH_SHIFT) |
+                 ((unsigned)core->simcpu->priv << FLAGS_PRIV_SHIFT);
+    capture_prediction(out, &core->fetch, execute && !core->execute_stalled ? &core->execute : NULL);
+    capture_stage(out + STAGES, &core->fetch, ADVANCE, LATCH_ONLY);
+    capture_stage(out + STAGES + ST_FIELDS, &core->decode,
                   issue ? ADVANCE : core->stalled ? WAITING : hold_id ? HELD : FLUSHED,
                   issue ? OPERANDS : LATCH_ONLY);
-    capture_stage(out + STAGES + 2 * ST_FIELDS, ex_advance ? &core->next_memory :
-                  core->execute_stalled ? &core->next_execute : &core->execute,
-                  ex_advance ? ADVANCE : core->execute_stalled ? WAITING :
-                  core->memory_stalled ? HELD : FLUSHED,
-                  ex_advance || core->execute_stalled ? EXECUTION : LATCH_ONLY);
-    capture_stage(out + STAGES + 3 * ST_FIELDS, mem_advance ? &core->next_commit :
-                  core->memory_stalled ? &core->next_memory : &core->memory,
-                  mem_advance ? ADVANCE : core->memory_stalled ? WAITING : FLUSHED,
-                  mem_advance || core->memory_stalled ? ADDRESSES : LATCH_ONLY);
+    capture_stage(out + STAGES + 2 * ST_FIELDS, &core->execute,
+                  hold_ex ? HELD : core->execute_stalled ? WAITING : execute ? ADVANCE : FLUSHED,
+                  execute ? EXECUTION : LATCH_ONLY);
+    capture_stage(out + STAGES + 3 * ST_FIELDS, &core->memory,
+                  core->memory_stalled ? WAITING : flush == FLUSH_WB ? FLUSHED : ADVANCE,
+                  flush == FLUSH_WB ? LATCH_ONLY : ADDRESSES);
     capture_stage(out + STAGES + 4 * ST_FIELDS, &core->commit,
-                  core->commit.latch.exception ? TRAP : RETIRED, ADDRESSES);
+                  core->commit.latch.has_exception ? TRAP : RETIRED, ADDRESSES);
     capture_events(out, &core->commit, interrupt, irq_priv);
     capture_control(out, core->simcpu);
-    if (trace->count == BLOCK_CYCLES) write_block(trace);
+    if (trace->count == BLOCK_CYCLES)
+    {
+        mtx_lock(&trace->mutex);
+        buffer->count = trace->count;
+        trace->count = 0;
+        trace->produced++;
+        cnd_signal(&trace->ready);
+        mtx_unlock(&trace->mutex);
+    }
 }

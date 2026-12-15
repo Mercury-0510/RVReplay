@@ -238,7 +238,7 @@ RVT2 按块分列编码并经 gzip 压缩。浏览器顺序读取，首批周期
 | ---------------------------- | ----------------------------- |
 | `src/core/`                  | 流水线、分支预测、CSR 和 MMU  |
 | `src/system/`                | 镜像装载、内存总线和外设      |
-| `src/utils/trace.c`          | RVT 采集与编码                |
+| `src/utils/`                 | RVT 采集、编码与异步写出      |
 | `tools/lib/riscv_disasm.js`  | 浏览器与命令行共用的指令表    |
 | `tools/viewer/`              | RVT 索引、源码回放和 CPI 图表 |
 

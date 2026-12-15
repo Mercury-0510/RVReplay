@@ -94,6 +94,20 @@ static void test_timer(void)
     sim_timer_advance(&split, 99);
     CHECK(timer.mtime == split.mtime && timer.remainder == split.remainder);
 
+    const uint32_t dividers[] = {1, 3, 100, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof(dividers) / sizeof(dividers[0]); ++i)
+    {
+        SimTimer single, batch;
+        CHECK(sim_timer_init(&single, dividers[i]) == 0);
+        single.mtime = UINT64_MAX;
+        single.remainder = dividers[i] - 1;
+        batch = single;
+        for (unsigned cycle = 0; cycle < 513; ++cycle)
+            sim_timer_advance(&single, 1);
+        sim_timer_advance(&batch, 513);
+        CHECK(batch.mtime == single.mtime && batch.remainder == single.remainder);
+    }
+
     SimMemory memory;
     CHECK(sim_memory_init(&memory, SIM_MTIMECMP, 4096) != 0);
     CHECK(sim_memory_init(&memory, SIM_MTIME & ~4095u, 4096) != 0);

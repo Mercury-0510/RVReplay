@@ -213,6 +213,40 @@ static void test_priority_and_masks(void)
     }
 }
 
+/* WB must see both a store that raises an IRQ and a read that claims one.
+ * Sampling only at the start of the cycle would make both a cycle late. */
+static void test_mmio_at_writeback(void)
+{
+    reset();
+    memory.timer.mtimecmp = 5;
+    machine.cpu.regs[1] = SIM_MTIME;
+    machine.cpu.regs[2] = 7;
+    write_bus(BASE, 4, store(2, 2, 1, 0));
+    write_bus(BASE + 4, 4, jal(0, 0));
+    CHECK(sim_machine_run(&machine, 4) == SIM_MACHINE_TIMEOUT);
+    CHECK(machine.cpu.time == 0 && !(machine.cpu.interrupt_lines & MIP_MTIP));
+    sim_machine_step(&machine);
+    CHECK(machine.cpu.time == 7 && (machine.cpu.interrupt_lines & MIP_MTIP));
+    CHECK(machine.core.stats.retired == 1);
+
+    reset();
+    enable_source(SIM_PLIC_UART_IRQ, 0, 1);
+    write_bus(SIM_UART_BASE + 1, 1, UART_IER_RX);
+    CHECK(sim_uart_receive(&memory.uart, 'X') == 0);
+    machine.cpu.regs[1] = SIM_PLIC_CLAIM(0);
+    write_bus(BASE, 4, imm(3, 3, 2, 1, 0));
+    write_bus(BASE + 4, 4, store(2, 3, 1, 0));
+    write_bus(BASE + 8, 4, jal(0, 0));
+    CHECK(sim_machine_run(&machine, 4) == SIM_MACHINE_TIMEOUT);
+    CHECK(machine.cpu.interrupt_lines & MIP_MEIP);
+    sim_machine_step(&machine);
+    CHECK(machine.cpu.regs[3] == SIM_PLIC_UART_IRQ);
+    CHECK(!(machine.cpu.interrupt_lines & MIP_MEIP));
+    CHECK(sim_machine_run(&machine, 2) == SIM_MACHINE_TIMEOUT);
+    CHECK(machine.cpu.interrupt_lines & MIP_MEIP); /* RX still asserted at completion. */
+    CHECK(machine.core.stats.retired == 2);
+}
+
 static void test_uart_delivery(void)
 {
     reset();
@@ -393,9 +427,10 @@ static void test_precise_boundary(void)
     machine.cpu.csr[CSR_MIE] = MIP_SSIP;
     machine.cpu.csr[CSR_MSTATUS] = MSTATUS_SIE;
     machine.cpu.csr[CSR_STVEC] = BASE + 0x100;
-    for (unsigned i = 0; i < 50 && !machine.core.commit.latch.exception; ++i)
+    for (unsigned i = 0; i < 50 && !machine.core.commit.latch.has_exception; ++i)
         sim_machine_step(&machine);
-    CHECK(machine.core.commit.latch.exception == 3);
+    CHECK(machine.core.commit.latch.has_exception);
+    CHECK(machine.core.commit.latch.exception_cause == EXC_ILLEGAL_INSN);
     csr_store(&machine.cpu, CSR_MIP, MIP_SSIP);
     machine.core.config.stop_pc_valid = 1;
     machine.core.config.stop_pc = BASE + 0x100;
@@ -411,6 +446,7 @@ int main(void)
     test_uart_irq();
     test_csr_and_time();
     test_priority_and_masks();
+    test_mmio_at_writeback();
     test_uart_delivery();
     test_timer_forwarding();
     test_external_routing();

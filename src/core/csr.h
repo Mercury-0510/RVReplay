@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "cpu_state.h"
+#include "pmp.h"
 
 #define PRIV_U 0u
 #define PRIV_S 1u
@@ -34,12 +35,6 @@
 #define CSR_MARCHID    0xf12u
 #define CSR_MIMPID     0xf13u
 #define CSR_MHARTID    0xf14u
-#define CSR_PMPCFG0    0x3a0u
-#define CSR_PMPCFG1    0x3a1u
-#define CSR_PMPCFG2    0x3a2u
-#define CSR_PMPCFG3    0x3a3u
-#define CSR_PMPADDR0   0x3b0u
-#define CSR_PMPADDR15  0x3bfu
 #define CSR_CYCLE      0xc00u
 #define CSR_TIME       0xc01u
 #define CSR_INSTRET    0xc02u
@@ -85,25 +80,6 @@
 #define MTVEC_MODE_MASK UINT64_C(3)
 
 #define MEPC_MASK (RV_MASK & ~UINT64_C(3))
-#define PMPADDR_MASK (RV_MASK >> 2)
-
-/* PMP 配置字节：权限位与地址匹配模式。 */
-#define PMP_R (1u << 0)
-#define PMP_W (1u << 1)
-#define PMP_X (1u << 2)
-#define PMP_A_SHIFT 3u
-#define PMP_A_MASK (3u << PMP_A_SHIFT)
-#define PMP_A_TOR (1u << PMP_A_SHIFT)
-#define PMP_A_NA4 (2u << PMP_A_SHIFT)
-#define PMP_A_NAPOT (3u << PMP_A_SHIFT)
-
-enum
-{
-    PMP_ACCESS_FETCH = PMP_X,
-    PMP_ACCESS_LOAD = PMP_R,
-    PMP_ACCESS_STORE = PMP_W,
-    PMP_ACCESS_AMO = PMP_R | PMP_W
-};
 
 #define CSR_F3_RW  1u
 #define CSR_F3_RS  2u
@@ -124,14 +100,13 @@ int csr_next_interrupt(const struct RISCVSIMCPUState *cpu);
 
 void csr_store(struct RISCVSIMCPUState *cpu, uint32_t addr, uint64_t value);
 
+/* CSRRS/CSRRC and their immediate forms suppress writes when rs1/zimm is zero. */
+static inline int csr_writes(unsigned funct3, unsigned rs1_field)
+{
+    return funct3 == CSR_F3_RW || funct3 == CSR_F3_RWI || rs1_field != 0;
+}
+
 int csr_access(struct RISCVSIMCPUState *cpu, uint32_t addr, unsigned funct3,
                unsigned rs1_field, uint64_t src, uint64_t *old);
-
-/* PMP 检查：need 为 PMP_R / PMP_W / PMP_X 的组合。M 模式不受 PMP 限制。
- * 返回 1 表示允许，0 表示拒绝（S/U 模式无匹配项或权限不足）。 */
-int csr_pmp_ok(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
-               unsigned need);
-int csr_pmp_ok_for_priv(const struct RISCVSIMCPUState *cpu, uint64_t addr, unsigned width,
-                        unsigned need, unsigned priv);
 
 #endif

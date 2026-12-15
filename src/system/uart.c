@@ -87,7 +87,7 @@ int sim_uart_read(SimUart *uart, uint64_t addr, uint64_t *value)
     case 2:
         *value = interrupt_id(uart) | (uart->fcr & 1u ? 0xc0u : 0);
         if ((*value & 0x0fu) == 2)
-            uart->tx_pending = 0; /* Reading a THRE IIR acknowledges that event only. */
+            uart->tx_pending = false; /* Reading a THRE IIR acknowledges that event only. */
         break;
     case 3: *value = uart->lcr; break;
     case 4: *value = uart->mcr; break;
@@ -104,14 +104,14 @@ int sim_uart_write(SimUart *uart, uint64_t addr, uint64_t value)
     switch (addr - SIM_UART_BASE) {
     case 0:
         if (uart->lcr & UART_LCR_DLAB) { uart->dll = (uint8_t)value; return 0; }
-        uart->tx_pending = 0; /* THR acknowledges THRE; output completes synchronously. */
+        uart->tx_pending = false; /* THR acknowledges THRE; output completes synchronously. */
         break;
     case 1:
         if (uart->lcr & UART_LCR_DLAB) uart->dlm = (uint8_t)value;
         else
         {
             if (!(uart->ier & UART_IER_TX) && (value & UART_IER_TX))
-                uart->tx_pending = 1;
+                uart->tx_pending = true;
             uart->ier = (uint8_t)value & 0x0f;
         }
         return 0;

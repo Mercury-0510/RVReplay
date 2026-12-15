@@ -20,15 +20,19 @@ typedef struct SimBus
     int (*write)(void *, uint64_t, unsigned, uint64_t);
 } SimBus;
 
-/* Blocking EX latency in simulated cycles. */
+/* Defaults for builds outside CMake. Blocking EX latency includes the issue cycle. */
+#ifndef M_EX_MUL_CYCLES
 #define M_EX_MUL_CYCLES 1
+#endif
+#ifndef M_EX_DIV_CYCLES
 #define M_EX_DIV_CYCLES 1
+#endif
 
 typedef struct CoreConfig
 {
     uint64_t stop_pc;
-    int stop_pc_valid;
-    int unrestricted_fetch; /* System/ELF execution may fetch anywhere allowed by MMU/PMP. */
+    bool stop_pc_valid;
+    bool unrestricted_fetch; /* System/ELF execution may fetch anywhere allowed by MMU/PMP. */
     BranchPredictionMode branch_prediction;
 } CoreConfig;
 
@@ -75,36 +79,38 @@ typedef struct Sv39TlbEntry
 
 typedef struct INCore
 {
+    /* Configuration and statistics. */
     CoreConfig config;
     CoreStats stats;
     BranchPredictor predictor;
 
+    /* Pipeline registers: each stage owns its instruction until the clock edge.
+     * IF is scratch for this cycle. */
     CPUStage fetch;
     CPUStage decode;
     CPUStage execute;
     CPUStage memory;
     CPUStage commit;
+    uint64_t fetch_pc;
+    bool fetch_done;
+    bool stalled, redirected, halted;
+    bool memory_stalled;
+    bool execute_stalled;
+    bool irq_draining;
 
-    CPUStage next_decode, next_execute, next_memory, next_commit;
-
+    /* Immutable or externally owned execution resources. */
     const uint32_t *program;
     size_t program_size;
-    size_t fetch_index;
     uint64_t program_base;
-    uint64_t fetch_pc;
-    int fetch_done, stalled, redirected, halted;
-    int memory_stalled;
-    int execute_stalled;
-
     uint8_t *data;
     size_t data_size;
-
     SimBus bus;
     uint64_t (*interrupt_pending)(void *);
     uint64_t (*read_time)(void *);
-    int irq_draining;
     struct TraceWriter *trace;
     struct RISCVSIMCPUState *simcpu;
+
+    /* Address-translation caches (RV64 Sv39). */
 #if RISCV_XLEN == 64
     Sv39TlbEntry itlb[SV39_TLB_ENTRIES];
     Sv39TlbEntry dtlb[SV39_TLB_ENTRIES];
@@ -116,6 +122,9 @@ void in_core_init(INCore *core, struct RISCVSIMCPUState *cpu, const CoreSetup *s
 int in_core_finished(const INCore *core);
 
 void in_core_run(INCore *core, uint64_t cycles);
+/* Advance a running core by one cycle, returning nonzero when it stops. */
+int in_core_step(INCore *core);
+/* Evaluate a live pipeline and latch its results. The caller advances the clock. */
 int in_core_run_5_stage(INCore *core);
 
 #endif

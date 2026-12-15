@@ -14,11 +14,12 @@ typedef struct TraceWriter TraceWriter;
 
 #if ENABLE_TRACE
 #include "../core/branch_predictor.h"
+#include "../core/cpu_latches.h"
 
 TraceWriter *trace_open(const char *path, BranchPredictionMode branch_prediction);
 int trace_failed(const TraceWriter *trace);
 int trace_close(TraceWriter *trace);
 void trace_cycle(const struct INCore *core, uint64_t fetch_pc, unsigned priv,
-                 int control_flush, int interrupt, unsigned irq_priv);
+                 PipelineFlush flush, int interrupt, unsigned irq_priv);
 #endif
 #endif
