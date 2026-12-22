@@ -1030,3 +1030,70 @@ abbr[title] { text-underline-offset: 2px; }
     .playback-speed { gap: 4px; }
     .rate-options span { min-inline-size: 22px; padding-inline: 3px; }
 }
+
+#terminal {
+    position: fixed;
+    inset: 64px 12px auto auto;
+    margin: 0;
+    z-index: 10;
+    width: min(660px, calc(100% - 24px));
+    max-height: 65vh;
+}
+#terminal-screen, .terminal-input {
+    margin: 0;
+    padding: 10px 14px;
+    background: #101c29;
+    color: #d5f5e6;
+    font: 13px/1.25 monospace;
+}
+#open-terminal {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: white;
+    background: var(--accent);
+    border-color: transparent;
+}
+#open-terminal:hover { background: #0c4696; }
+#open-terminal[aria-expanded="true"] { background: var(--advance); }
+#open-terminal[aria-expanded="true"]:hover { background: #065c39; }
+#terminal .dialog-head { cursor: grab; touch-action: none; user-select: none; }
+#terminal .dialog-head:active { cursor: grabbing; }
+#terminal .dialog-head form { margin-left: auto; }
+#terminal-screen { height: 32em; overflow: auto; overscroll-behavior: contain; }
+.terminal-cursor {
+    display: inline-block;
+    width: 0;
+    vertical-align: top;
+    pointer-events: none;
+}
+.terminal-cursor::before {
+    content: '';
+    display: block;
+    width: 1ch;
+    height: 1.25em;
+    background: #63dfb166;
+    border-bottom: 3px solid #63dfb1;
+    box-sizing: border-box;
+}
+.terminal-input { border-top: 1px solid #314454; color: #98afc7; }
+.terminal-input code { white-space: pre-wrap; overflow-wrap: anywhere; color: #ffda92; }
+
+#open-help { color: var(--accent); background: var(--highlight); }
+#open-help:hover { border-color: currentColor; }
+#viewer-help { max-height: min(85dvh, 800px); }
+#viewer-help .dialog-head { justify-content: space-between; padding-inline: 16px; }
+.help-body { overflow: auto; padding: 14px 20px 20px; line-height: 1.65; overflow-wrap: anywhere; }
+.help-body a { color: var(--accent); }
+.help-body h3 { margin: 14px 0 4px; font-size: 15px; }
+.help-body ul { margin: 4px 0 0; padding-left: 20px; }
+.help-body li + li { margin-top: 4px; }
+.help-body li::marker { color: var(--accent); }
+.help-body details { margin-top: 8px; }
+.help-body summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.help-body details p { margin-top: 6px; }
+.help-body pre { padding: 10px; background: var(--panel); overflow-x: auto; font-size: 12px; }
