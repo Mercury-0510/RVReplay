@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>RVReplay · CPU 回放</title>
-<link rel="stylesheet" href="viewer/replay.css?v=3">
+<link rel="stylesheet" href="viewer/replay.css?v=4">
 </head>
 <body>
 <main>
@@ -18,13 +18,14 @@
                 <span id="load-progress-bar"></span>
             </div>
         </div>
-        <div class="imports" role="group" aria-label="导入文件">
+        <div class="imports" role="group" aria-label="导入文件与帮助">
             <button id="open-trace" class="import-action" type="button">导入轨迹</button>
             <button id="open-example" class="import-action" type="button"
                 data-example-root="https://mercury-0510.github.io/RVReplay/examples/donut/">加载 Donut 示例（约 1 MB）</button>
             <button id="open-image" class="import-action" type="button" disabled>导入镜像</button>
             <button id="open-source" class="import-action" type="button" disabled>导入源码包</button>
             <button id="open-user-source" class="import-action" type="button" disabled>导入用户态源码</button>
+            <button id="open-help" class="import-action" type="button" aria-haspopup="dialog" aria-controls="viewer-help">说明</button>
             <input id="trace-file" type="file" accept=".rvt" hidden>
             <input id="image-file" type="file" hidden>
             <input id="source-file" type="file" accept=".rvs" hidden>
@@ -91,6 +92,14 @@
                             <button type="button" data-mode="assembly" aria-pressed="true" aria-controls="program-scroll">汇编</button>
                             <button type="button" data-mode="source" aria-pressed="false" aria-controls="source-panel">源码</button>
                         </div>
+                        <button id="open-terminal" disabled aria-controls="terminal" aria-expanded="false">
+                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                                stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <rect x="1" y="2" width="14" height="12" rx="2"/>
+                                <path d="M4 6l2 2-2 2m4 0h3"/>
+                            </svg>
+                            终端显示
+                        </button>
                         <span id="program-source" class="muted"></span>
                     </div>
                     <div id="assembly-tools" class="group">
@@ -240,8 +249,9 @@
                     <div class="rate-options">
                         <label><input class="visually-hidden" type="radio" name="playback-rate" value="1"><span>1</span></label>
                         <label><input class="visually-hidden" type="radio" name="playback-rate" value="3" checked><span>3</span></label>
-                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="10"><span>10</span></label>
                         <label><input class="visually-hidden" type="radio" name="playback-rate" value="30"><span>30</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="120"><span>120</span></label>
+                        <label><input class="visually-hidden" type="radio" name="playback-rate" value="1000"><span>1000</span></label>
                     </div>
                     <span class="rate-unit" aria-hidden="true">拍/秒</span>
                 </fieldset>
@@ -249,12 +259,63 @@
         </footer>
     </div>
 </main>
+<dialog id="viewer-help" class="replay-dialog" aria-labelledby="help-title">
+    <div class="dialog-head">
+        <h2 id="help-title" tabindex="-1" autofocus>回放器使用说明</h2>
+        <form method="dialog"><button aria-label="关闭说明">关闭</button></form>
+    </div>
+    <div class="help-body" tabindex="0">
+        <a href="https://github.com/Mercury-0510/RVReplay" target="_blank" rel="noopener noreferrer">源码仓库 · github.com/Mercury-0510/RVReplay ↗</a>
+        <h3>先试试 Donut</h3>
+        <p>Donut 是一个用字符绘制旋转甜甜圈的 RV64 裸机程序。点击「加载 Donut 示例」联网获取约 1 MB 的轨迹、镜像和源码包。示例截取程序启动片段，打开后定位到第 158 拍。试着点「下一拍」，对照源码和流水线。</p>
+        <h3>顶栏 · 导入自己的程序</h3>
+        <p>先点「导入轨迹」选择模拟器用 <code>--trace</code> 录制的 <code>.rvt</code>，即可回放。其余文件按需导入，请选用与轨迹匹配的版本。</p>
+        <ul>
+            <li><strong>导入镜像</strong>　选择 ELF 或裸二进制，补全未执行的汇编指令。</li>
+            <li><strong>导入源码包</strong>　选择用 <code>tools/source_map.py</code> 生成的内核或裸机 <code>.rvs</code>。</li>
+            <li><strong>导入用户态源码</strong>　可多选用户程序的 <code>.rvs</code>，需要指定地址映射时一并选择 <code>.rvsm</code>。</li>
+        </ul>
+        <details>
+            <summary>如何生成内核和用户态 .rvs？</summary>
+            <p>先用 <code>-g</code> 编译，保留调试行号。裸机、内核和单个用户程序都可用 <code>source_map.py</code>，分别传入各自的 ELF 和同次构建的源码目录。</p>
+            <p>以 xv6 为例，准备好配套源码后，在仓库根目录用同一份源码生成内核包，再从录制时的磁盘镜像批量生成用户包。</p>
+            <pre><code>python3 tools/source_map.py programs/xv6/prebuilt/kernel.elf \
+  --source-root out/sources/xv6 \
+  --alias 0x3ffffff000:0x80009000:0x1000 -o out/sources/xv6.rvs
+
+python3 tools/xv6_source_map.py out/xv6/run/fs.img \
+  --source-root out/sources/xv6 -o out/sources/xv6-user</code></pre>
+            <p>用「导入源码包」选择 <code>xv6.rvs</code>，用「导入用户态源码」多选 <code>xv6-user/</code> 下的 <code>.rvs</code>。</p>
+        </details>
+        <h3>中间 · 对照同一拍</h3>
+        <p>小窗口可用标签切换面板。</p>
+        <ul>
+            <li><strong>上方 CPI</strong>　查看每条指令的平均周期数。「自动」选择统计窗口，「分割线」标记特权级切换。滚轮缩放，拖动平移，点击跳转。</li>
+            <li><strong>左侧程序</strong>　切换「汇编 / 源码」，勾选「自动定位」跟随当前指令。源码默认跟随写回段（WB），也可手动选段。</li>
+            <li><strong>终端显示</strong>　回看串口输出、光标和程序已读输入。拖动标题栏移动浮窗，滚动查看历史。</li>
+            <li><strong>左下分支预测</strong>　查看命中率和预测结果。使用动态预测器时可点「预测表」查看各表项。</li>
+            <li><strong>右侧流水线与控制状态</strong>　点击流水段查看指令和操作数，对照寄存器变化。展开「全部 CSR」查看控制与状态寄存器。</li>
+        </ul>
+        <h3>底栏 · 控制回放</h3>
+        <p>空格播放或暂停，← / → 对应「上一拍 / 下一拍」。拖动进度条，或输入周期号点「跳转」。右侧选择 1、3、30、120 或 1000 拍/秒，也可用 Ctrl + 左右方向键换档。</p>
+    </div>
+</dialog>
+<dialog id="terminal" class="replay-dialog" aria-labelledby="terminal-title">
+    <div class="dialog-head" title="拖动标题栏移动终端">
+        <h2 id="terminal-title">UART 终端</h2>
+        <span id="terminal-cycle" class="muted"></span>
+        <form method="dialog"><button>关闭</button></form>
+    </div>
+    <pre id="terminal-screen" tabindex="0" aria-label="串口输出"></pre>
+    <div class="terminal-input">程序已读输入 <code id="terminal-input"></code></div>
+</dialog>
+<script src="viewer/terminal.js"></script>
 <script src="viewer/vendor/preact-10.29.8.umd.js"></script>
 <script src="lib/riscv_disasm.js"></script>
 <script src="viewer/rvt_page_store.js"></script>
-<script src="viewer/rvt_reader.js?v=3"></script>
-<script src="viewer/cpi_chart.js?v=3"></script>
-<script src="viewer/source_replay.js?v=3"></script>
-<script src="viewer/replay.js?v=3"></script>
+<script src="viewer/rvt_reader.js?v=4"></script>
+<script src="viewer/cpi_chart.js?v=4"></script>
+<script src="viewer/source_replay.js?v=4"></script>
+<script src="viewer/replay.js?v=4"></script>
 </body>
 </html>

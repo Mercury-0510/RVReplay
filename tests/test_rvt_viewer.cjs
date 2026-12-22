@@ -7,7 +7,7 @@ const {test} = require('node:test');
 const {runInThisContext} = require('node:vm');
 const {gzipSync} = require('node:zlib');
 
-for (const script of ['rvt_page_store.js', 'rvt_reader.js', 'source_replay.js']) {
+for (const script of ['rvt_page_store.js', 'rvt_reader.js', 'terminal.js', 'source_replay.js']) {
     const filename = join(__dirname, '../tools/viewer', script);
     runInThisContext(readFileSync(filename, 'utf8'), {filename});
 }
@@ -236,4 +236,41 @@ test('explicit user source epochs select relocated modules and validate instruct
     assert.equal(mapping.bundle.lookupLinked(linked, wordB)[0].file.path, 'b.c');
     assert.equal(mapping.bundle.lookupLinked(linked, wordA), null);
     await assert.rejects(readUserSourceMappings(file([first, {...second, from: 3}]), 64, bundles), /映射无效/);
+});
+
+test('UART replay skips divisor accesses and rewinds across blocks', async () => {
+    const uart = 0x10000000;
+    const store = (byte, offset = 0) => row(0, 0n, [
+        [wbState, [5, 0, 0x23]], [wbState + 13, [uart + offset]], [8, [32, 0, byte]]
+    ]);
+    const load = byte => row(0, 0n, [
+        [wbState, [5, 0, 0x83]], [wbState + 13, [uart]], [8, [1, byte]]
+    ]);
+    const trace = await openTrace(encodeBlock([store(128, 3)]),
+        encodeBlock([store(1), load(1), store(0, 3), store(65), load(0), load(113)]));
+    await trace.done;
+    const replay = createTerminalReplay(trace.uartEvents);
+    assert.deepEqual(replay.seek(7), {output: 'A', cursor: 1, input: 'q'});
+    assert.deepEqual(replay.seek(4), {output: '', cursor: 0, input: ''});
+    assert.deepEqual(replay.seek(5), {output: 'A', cursor: 1, input: ''});
+    assert.equal(replay.seek(6), null);
+    await trace.close();
+});
+
+test('UART screen handles UTF-8, cursor home, overwrite and clear', () => {
+    const events = Array.from(Buffer.from('abc\r\n中文\x1b[HX\bY\x1b[2J'), (byte, i) => ({cycle: i + 1, byte}));
+    const replay = createTerminalReplay(events);
+    assert.equal(replay.seek(events.length - 4).output, 'Ybc\n中文');
+    assert.equal(replay.seek(events.length).output, '');
+});
+
+test('UART cursor follows edits, home, tabs and rewind independently of output length', () => {
+    const events = Array.from(Buffer.from('abc\rX\n12\b\x1b[H\t'), (byte, i) => ({cycle: i + 1, byte}));
+    const replay = createTerminalReplay(events);
+    assert.equal(replay.seek(4).cursor, 0);
+    assert.equal(replay.seek(5).cursor, 1);
+    assert.equal(replay.seek(9).cursor, 5);
+    assert.equal(replay.seek(12).cursor, 0);
+    assert.equal(replay.seek(13).cursor, 8);
+    assert.equal(replay.seek(6).cursor, 4);
 });

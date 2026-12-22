@@ -1,10 +1,25 @@
 # RVReplay
 
-**用 C 实现的 RISC-V 五级流水线模拟器**，支持浏览器逐拍回放。可对照 C / 汇编源码、ELF 机器指令，以及指令在 IF、ID、EX、MEM、WB 各级的状态。支持 RV32IMA、RV64IMA、M/S/U 特权级和 RV64 Sv39 分页。
+RVReplay 是用 C 实现的 RISC-V 五级流水线模拟器，支持在浏览器中逐拍对照源码、汇编、流水线状态和 UART 输入输出。
+
+**五级流水线逐拍回放**
 
 ![RVReplay 逐拍回放录屏预览](docs/pic/cpu-trace-preview.gif)
 
-点击「加载 Donut 示例」可一键导入轨迹、镜像和源码包，并跳到第 `158` 拍查看源码回放。 [在线回放器](https://mercury-0510.github.io/RVReplay/)
+**Donut 源码与 UART 终端同步回放**
+
+![Donut 回放演示：左侧源码跟随执行位置，UART 终端逐行绘制字符画，右侧显示流水线和寄存器](docs/pic/cpu-trace-preview-terminal.gif)
+
+[在线回放器](https://mercury-0510.github.io/RVReplay/) · [回放器说明](tools/README.md)
+
+## 浏览器回放
+
+打开 `tools/trace_view.html`，导入 `.rvt` 轨迹即可查看流水线和反汇编。导入配套的 `.rvs` 源码包可定位源码行，导入 ELF 镜像可补全未执行的指令。
+
+- **播放**　空格播放或暂停，`←` / `→` 单步，输入周期号后回车跳转。
+- **调速**　用 `Ctrl+←` / `Ctrl+→` 切换 1、3、30、120、1000 拍/秒。
+- **终端**　点击「终端显示」同步查看串口输出、光标和程序已读输入。浮窗可拖动、滚动，只读。
+- **分析**　点选流水段查看指令和锁存值，结合 CPI 图、分支预测和控制状态分析停顿。
 
 ## 快速开始
 
@@ -50,10 +65,6 @@ xv6 需要 128 MiB 内存，启动时必须保留 `--ram-size 134217728`：
 ```
 
 看到 `$` 后可输入 Shell 命令。录制完整启动时在命令末尾加 `--trace out/traces/xv6.rvt`（先执行 `mkdir -p out/traces`），按 `Ctrl+C` 结束并等终端提示符返回，再导入轨迹。
-
-## 回放流水线
-
-模拟器录制 `.rvt` 轨迹，`tools/source_map.py` 用同一份 ELF 和源码生成 `.rvs` 源码包。把两者导入浏览器回放页，即可对照源码、汇编和周期；只导入 RVT 也能查看流水线和反汇编。更多操作见 [回放器说明](tools/README.md)。
 
 ### xv6 带轨迹运行与源码回放
 
@@ -102,15 +113,7 @@ mkdir -p out/traces
   --stop-pc test_smoke_done --trace out/traces/cpu-trace.rvt
 ```
 
-| 面板 | 可查看内容 |
-| --- | --- |
-| 流水线与寄存器 | 各级指令、前进与停顿、冲刷、异常和整数寄存器写回 |
-| 汇编 | 当前指令和所属地址空间，可固定页表根或对比全部 |
-| CPI | 滑动窗口内周期数 ÷ 退休指令数，按特权级着色（U 绿、S 蓝、M 橙） |
-| 控制状态 | 特权级、CSR 变化、Sv39 页表根、中断和 LR/SC 保留状态 |
-| 分支预测 | 退休分支命中率、预测与实际地址、动态预测器状态 |
-
-「导入镜像」可以补全轨迹中尚未执行的指令。缩放、跟随、键盘快捷键等操作见 [回放器说明](tools/README.md)。
+[了解缩放、跟随和快捷键](tools/README.md)
 
 ## 回放自己的程序
 
@@ -164,7 +167,7 @@ python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 
 ## 实现
 
-模拟器用五级流水线运行 RV32IMA 或 RV64IMA，支持陷阱、CSR、Sv39 分页，以及 UART、定时器、PLIC 和 VirtIO 磁盘。普通访存在 WB 完成实际读写，原子操作在 MEM 执行。`--trace` 每拍采集流水线状态、寄存器写回和架构事件，RVT2 分列编码后经 gzip 压缩；浏览器顺序读取、按需解码，读到首批周期即可播放。
+模拟器用五级流水线运行 RV32IMA 或 RV64IMA，支持 M/S/U 特权级、陷阱、CSR、RV64 Sv39 分页，以及 UART、定时器、PLIC 和 VirtIO 磁盘。普通访存在 WB 完成实际读写，原子操作在 MEM 执行。`--trace` 每拍采集流水线状态、寄存器写回和架构事件，RVT2 分列编码后经 gzip 压缩；浏览器顺序读取、按需解码，读到首批周期即可播放。
 
 `tools/source_map.py` 调用 GNU `addr2line` 生成 `.rvs` 源码包，回放时按 PC 查找区间并核对机器码。汇编列表按取指地址空间分组，Sv39 按页表根划分，S/U 共享页表根时归入同一组。格式与匹配规则见 [tools/README.md](tools/README.md)。
 
@@ -174,7 +177,7 @@ python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 | `src/system/` | 镜像装载、内存总线和外设 |
 | `src/utils/` | RVT 采集、编码与异步写出 |
 | `tools/lib/riscv_disasm.js` | 浏览器与命令行共用的指令表 |
-| `tools/viewer/` | RVT 索引、源码回放和 CPI 图表 |
+| `tools/viewer/` | RVT 索引、源码回放、UART 终端和 CPI 图表 |
 
 ## 兼容性
 
@@ -192,7 +195,7 @@ ctest --test-dir build --output-on-failure
 node --test tests/test_rvt_viewer.cjs
 ```
 
-CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的地址空间分组、特权级索引和源码包匹配。安装带提交日志的 Spike 后，可用 `python3 tools/spike_compare.py` 按退休指令、异常和中断逐条比对架构结果。
+CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的地址空间分组、特权级索引、源码包匹配和 UART 终端回放。安装带提交日志的 Spike 后，可用 `python3 tools/spike_compare.py` 按退休指令、异常和中断逐条比对架构结果。
 
 ## 运行产物
 

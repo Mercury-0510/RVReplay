@@ -873,12 +873,69 @@ function selectListingMode(mode) {
     }
 }
 
+const terminalDialog = byId('terminal');
+const terminalButton = byId('open-terminal');
+let terminalReplay;
+
+function showTerminal() {
+    if (!terminalDialog.open) return;
+    byId('terminal-cycle').textContent = '周期 ' + cycle;
+    const state = terminalReplay.seek(cycle);
+    if (!state) return;
+    const screen = byId('terminal-screen');
+    const atBottom = screen.scrollHeight - screen.clientHeight - screen.scrollTop <= 2;
+    const cursor = document.createElement('span');
+    cursor.className = 'terminal-cursor';
+    cursor.setAttribute('aria-hidden', 'true');
+    screen.replaceChildren(state.output.slice(0, state.cursor), cursor, state.output.slice(state.cursor));
+    if (atBottom) screen.scrollTop = screen.scrollHeight;
+    byId('terminal-input').textContent = state.input || '—';
+}
+
+const terminalHeader = terminalDialog.querySelector('.dialog-head');
+let terminalDrag;
+
+function positionTerminal(left, top) {
+    const {clientWidth, clientHeight} = document.documentElement;
+    terminalDialog.style.left = Math.max(0, Math.min(left, clientWidth - terminalDialog.offsetWidth)) + 'px';
+    terminalDialog.style.top = Math.max(0, Math.min(top, clientHeight - terminalDialog.offsetHeight)) + 'px';
+}
+
+function fitTerminal() {
+    if (!terminalDialog.open) return;
+    const {left, top} = terminalDialog.getBoundingClientRect();
+    positionTerminal(left, top);
+}
+
+terminalHeader.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary || event.target.closest('button')) return;
+    const {left, top} = terminalDialog.getBoundingClientRect();
+    terminalDrag = {id: event.pointerId, x: event.clientX - left, y: event.clientY - top};
+    terminalHeader.setPointerCapture(event.pointerId);
+});
+terminalHeader.addEventListener('pointermove', event => {
+    if (event.pointerId !== terminalDrag?.id) return;
+    positionTerminal(event.clientX - terminalDrag.x, event.clientY - terminalDrag.y);
+});
+terminalHeader.addEventListener('lostpointercapture', () => { terminalDrag = null; });
+window.addEventListener('resize', fitTerminal);
+
+terminalButton.addEventListener('click', () => {
+    if (terminalDialog.open) return terminalDialog.close();
+    terminalDialog.show();
+    terminalButton.setAttribute('aria-expanded', 'true');
+    showTerminal();
+    fitTerminal();
+});
+terminalDialog.addEventListener('close', () => terminalButton.setAttribute('aria-expanded', 'false'));
+
 function showCycle(locate = follow.checked) {
     const {frame, values} = snapshot;
     const control = frame.control;
     cycleControl.value = cycle;
     updatePlaybackControls();
     cpiChart.showCycle(cycle);
+    showTerminal();
     showListing(frame, locate);
     const summary = [
         'PC ' + frame.pc,
@@ -996,17 +1053,26 @@ async function readCycle(target) {
     }
 }
 
-function schedulePlayback() {
+function schedulePlayback(previousTick = performance.now()) {
     if (!playing || timer !== null || cycleRequest) return;
     if (cycle === trace.cycleCount) {
         if (traceComplete) pause();
         updateTraceStatus();
         return;
     }
+    // Batch high-speed playback into roughly one update per display frame.
+    const period = 1000 / Number(speedControl.querySelector('input:checked').value);
+    const now = performance.now();
+    const batch = period < 4;
+    const deadline = Math.max(now, previousTick + (batch ? 16 : period));
     timer = window.setTimeout(async () => {
         timer = null;
-        if (await readCycle(cycle + 1)) schedulePlayback();
-    }, 1000 / Number(speedControl.querySelector('input:checked').value));
+        const elapsed = performance.now() - previousTick;
+        const steps = batch ? Math.max(1, Math.floor(elapsed / period)) : 1;
+        if (await readCycle(cycle + steps)) {
+            schedulePlayback(batch ? previousTick + steps * period : deadline);
+        }
+    }, deadline - now);
 }
 
 async function start() {
@@ -1043,7 +1109,14 @@ stageDetails.addEventListener('close', () => {
     activeStage?.focus({preventScroll: true});
 });
 
-for (const dialog of [stageDetails, branchTableDialog]) {
+const viewerHelp = byId('viewer-help');
+byId('open-help').addEventListener('click', () => {
+    if (playing) pause();
+    viewerHelp.showModal();
+    viewerHelp.querySelector('.help-body').scrollTop = 0;
+});
+
+for (const dialog of [stageDetails, branchTableDialog, viewerHelp]) {
     dialog.addEventListener('click', event => {
         if (event.target === dialog) dialog.close();
     });
@@ -1152,6 +1225,7 @@ let pointerPlaybackKeys = false;
 const supportsOpenSelect = CSS.supports('selector(select:open)');
 document.addEventListener('pointerdown', () => { pointerPlaybackKeys = true; }, {capture: true});
 document.addEventListener('keydown', event => {
+    if (viewerHelp.open) return;
     const {key, target} = event;
     if (key === 'Tab') {
         pointerPlaybackKeys = false;
@@ -1209,6 +1283,8 @@ function loadTrace(loaded, name) {
     void trace?.close();
     snapshot = first;
     trace = loaded;
+    terminalReplay = createTerminalReplay(trace.uartEvents);
+    terminalButton.disabled = false;
     traceName = name;
     traceComplete = false;
     xlen = trace.xlen;

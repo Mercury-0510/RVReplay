@@ -308,6 +308,32 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         return column;
     }
 
+    const uartEvents = [];
+    let divisorLatch = false;
+
+    function indexUart(bytes, base, block, scratch, states, events, writes) {
+        const addressField = wbState + 13;
+        if (!modeAt(bytes, base, addressField)) return;
+        const addresses = decodeColumn(bytes, base, block, addressField, scratch[3]);
+        let stores, instructions;
+        for (let i = 0; i < block.count; i++) {
+            const offset = addresses[i] - 0x10000000;
+            if ((offset !== 0 && offset !== 3) || addresses[i + block.count] || states[i] !== 5) continue;
+            const cycle = block.start + i;
+            if ((events[i] >>> 5) & 15) {
+                stores ??= decodeColumn(bytes, base, block, 10, scratch[4]);
+                const byte = stores[i] & 255;
+                if (offset === 3) divisorLatch = Boolean(byte & 128);
+                else if (!divisorLatch) uartEvents.push({cycle, byte, input: false});
+            } else if (!offset && !divisorLatch && (events[i] & 31)) {
+                instructions ??= decodeColumn(bytes, base, block, wbState + 2, scratch[5]);
+                const byte = writes[i] & 255;
+                // Empty RX reads also return zero.
+                if (byte && (instructions[i] & 127) === 3) uartEvents.push({cycle, byte, input: true});
+            }
+        }
+    }
+
     function blockIndex(bytes, base, block, indexState) {
         const {count} = block;
         const {registerCheckpoint, scratch, branchRows, wbMissRows, branchUpdates, privilegeRows} = indexState;
@@ -345,6 +371,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
                 }
             }
         }
+        indexUart(bytes, base, block, scratch, writeback, events, writes);
         indexState.retired = retired;
 
         const flags = decodeColumn(bytes, base, block, 2, scratch[3]);
@@ -978,7 +1005,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     return {
         get cycleCount() { return cycleCount; },
         get instructionCount() { return instructionCount; },
-        xlen, firstPc, branchPrediction, retiredAt, privilegeAt, forEachPrivilegeChange,
+        uartEvents, xlen, firstPc, branchPrediction, retiredAt, privilegeAt, forEachPrivilegeChange,
         branchStatsAt, branchStateAt, branchTableAt,
         isPrepared, prepare, frameAt, registersAt, instructionGroups, scanUserRuns, done, close
     };
