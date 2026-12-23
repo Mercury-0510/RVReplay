@@ -33,6 +33,9 @@ const stageDetails = byId('stage-details');
 const detailTitle = byId('detail-title');
 const detailScroll = byId('detail-scroll');
 const controlFacts = byId('control-facts');
+const callstack = byId('callstack');
+const callstackEmpty = byId('callstack-empty');
+const callstackSummary = byId('callstack-summary');
 const csrPanel = byId('csr-panel');
 const csrChanges = byId('csr-changes');
 const csrDetails = byId('csr-details');
@@ -165,6 +168,8 @@ let cycleEditing = false;
 let selected = null;
 let playing = false;
 let timer = null;
+let shownCallStack = '';
+const callEntryLabels = {call: '调用', trap: '陷阱', mret: 'mret', sret: 'sret'};
 
 function formatValue(hex) {
     const value = BigInt(hex);
@@ -553,6 +558,69 @@ function showBranch(frame) {
         mode, policy, stats: trace.branchStatsAt(frame.cycle), state, retire: frame.branch?.retire
     }), branchPanel);
     if (branchTableDialog.open) showBranchTable(frame.cycle, state);
+}
+
+function CallStack({views}) {
+    return h('ol', {class: 'callstack-list'},
+        views.map((view, index) => {
+            const primary = view.locations?.[0];
+            const inlined = view.locations && view.locations.length > 1 ? view.locations : null;
+            const name = primary?.name || view.site?.pc || '未知位置';
+            const location = primary ? primary.file.path + ':' + primary.line : '';
+            const mode = privilege[view.priv] ?? '';
+            const title = [];
+            title.push('特权级 ' + (mode || '未知'));
+            if (view.site) title.push('指令 ' + view.site.pc + ' · ' + view.site.insn);
+            if (view.entry?.site) title.push('进入位置 ' + view.entry.site.pc);
+            if (view.locations) title.push(view.locations.map(item =>
+                (item.name || '?') + ' · ' + item.file.path + ':' + item.line).join(' → '));
+            return h('li', {
+                key: index, class: 'callstack-frame', 'data-depth': index,
+                'data-current': index === views.length - 1,
+                'data-entry': view.entry?.kind ?? 'root',
+                'data-privilege': mode || undefined, title: title.join('\n')
+            },
+                h('span', {class: 'callstack-mark', 'aria-hidden': 'true'}, index === 0 ? '●' : '›'),
+                h('strong', {class: 'callstack-name'}, name),
+                location && h('span', {class: 'callstack-location'}, location),
+                inlined && h('span', {class: 'callstack-inline'}, '+' + (inlined.length - 1)),
+                view.entry?.kind && view.entry.kind !== 'call' &&
+                    h('span', {class: 'callstack-kind'}, callEntryLabels[view.entry.kind] ?? view.entry.kind)
+            );
+        })
+    );
+}
+
+function showCallStack(frame) {
+    if (!trace?.callStackAt) return;
+    const stack = trace.callStackAt(frame.cycle);
+    const info = frame.stages.WB ?? frame.stages.IF;
+    const views = stack.frames.map(item => ({
+        ...item,
+        locations: sourceReplay.resolveSite(item.site, frame, info?.group)
+    }));
+    const signature = views.map(view => [
+        view.site?.pc, view.site?.insn, view.entry?.kind, view.entry?.site?.pc, view.priv,
+        view.locations?.map(location =>
+            location.name + ':' + location.file.path + ':' + location.line).join(',')
+    ].join('|')).join('/') + '/' + (stack.event ?? '');
+    if (signature === shownCallStack) return;
+    shownCallStack = signature;
+    const hasSite = views.some(view => view.site);
+    if (!hasSite) {
+        render(null, callstack);
+        callstackEmpty.hidden = false;
+        callstackEmpty.textContent = '本拍尚无已退休指令，调用栈将在首条指令退休后出现。';
+        callstackSummary.textContent = '';
+        return;
+    }
+    callstackEmpty.hidden = true;
+    render(h(CallStack, {views}), callstack);
+    callstack.scrollLeft = callstack.scrollWidth;
+    const unresolved = views.filter(view => !view.locations).length;
+    const suffix = stack.event ? ' · ' + (callEntryLabels[stack.event] ?? stack.event) : '';
+    callstackSummary.textContent = views.length + ' 层' +
+        (unresolved ? ' · ' + unresolved + ' 层未匹配源码' : '') + suffix;
 }
 
 function showPipelineNotice(frame, control) {
@@ -962,6 +1030,7 @@ function showCycle(locate = follow.checked) {
     showDetails(frame, control);
     showControl(frame);
     showBranch(frame);
+    showCallStack(frame);
 }
 
 function pause() {
@@ -1299,6 +1368,11 @@ function loadTrace(loaded, name) {
     programImageOption.hidden = true;
     sourceReplay.setBundle(null);
     sourceReplay.setUserSources(null);
+    shownCallStack = '';
+    render(null, callstack);
+    callstackEmpty.hidden = false;
+    callstackEmpty.textContent = '等待轨迹数据';
+    callstackSummary.textContent = '';
     selectListingMode('assembly');
     selected = null;
     stageDetails.close();
@@ -1374,13 +1448,19 @@ async function matchUserSources(source, bundles) {
     const {signal} = controller;
     userSourceController = controller;
     userSourceButton.setAttribute('aria-busy', 'true');
-    sourceReplay.setUserSources(null, true);
+    sourceReplay.setUserSources(null, true, bundles);
     try {
         const resolver = await matchUserSourceBundles(source, bundles, {signal});
-        if (!signal.aborted) sourceReplay.setUserSources(resolver);
+        if (!signal.aborted) {
+            sourceReplay.setUserSources(resolver, false, bundles);
+            if (snapshot) {
+                shownCallStack = '';
+                showCallStack(snapshot.frame);
+            }
+        }
     } catch (error) {
         if (!signal.aborted) {
-            sourceReplay.setUserSources(null);
+            sourceReplay.setUserSources(null, false, bundles);
             reportTraceError(error);
         }
     } finally {
@@ -1475,14 +1555,25 @@ async function importFiles(input) {
             sourceInput.value = '';
             selectListingMode('source');
             selectWorkspaceView('listing');
+            if (snapshot) {
+                shownCallStack = '';
+                showCallStack(snapshot.frame);
+            }
         }
         if (userBundles) {
             userSourceInput.value = '';
             userSourceController?.abort();
             userSourceController = undefined;
             userSourceButton.removeAttribute('aria-busy');
-            if (userResolver) sourceReplay.setUserSources(userResolver);
-            else void matchUserSources(source, [...userBundles.values()]);
+            if (userResolver) {
+                sourceReplay.setUserSources(userResolver, false, [...userBundles.values()]);
+                if (snapshot) {
+                    shownCallStack = '';
+                    showCallStack(snapshot.frame);
+                }
+            } else {
+                void matchUserSources(source, [...userBundles.values()]);
+            }
             selectListingMode('source');
             selectWorkspaceView('listing');
         }
