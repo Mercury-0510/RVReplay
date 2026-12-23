@@ -274,3 +274,146 @@ test('UART cursor follows edits, home, tabs and rewind independently of output l
     assert.equal(replay.seek(13).cursor, 8);
     assert.equal(replay.seek(6).cursor, 4);
 });
+
+test('logical call stack tracks calls, returns, trap boundaries and block rewinds', async () => {
+    const eventField = 8;
+    const call = 0x000000ef;          // jal ra, ...
+    const callIndirect = 0x000080e7;  // jalr ra, 0(ra)
+    const ret = 0x00008067;
+    const mret = 0x30200073;
+    const sret = 0x10200073;
+    const ecall = 0x00000073;
+    const nop = 0x00000013;
+    const stackRow = (state, pc, insn, event = 0) => row(supervisor, 0n, [
+        [wbState, [state, pc, insn]],
+        ...(event ? [[eventField, [event]]] : [])
+    ]);
+    const trace = await openTrace(
+        encodeBlock([
+            stackRow(5, 0x80000000, call),          // 1: 调用，进入第一层
+            stackRow(5, 0x80000010, nop),           // 2
+            stackRow(5, 0x80000014, callIndirect),  // 3: 嵌套调用
+            stackRow(5, 0x80000020, nop)            // 4
+        ]),
+        encodeBlock([
+            stackRow(5, 0x80000024, ret),           // 5: 返回
+            stackRow(5, 0x80000028, mret),          // 6: 启动路径 mret，进入新帧
+            stackRow(5, 0x80000040, sret),          // 7: 无陷阱边界的 sret，重置根帧
+            stackRow(6, 0x80000044, ecall),         // 8: 异常陷阱
+            stackRow(5, 0x80001000, nop),           // 9: 陷阱处理代码
+            stackRow(5, 0x80001004, sret)           // 10: 退出陷阱
+        ]),
+        encodeBlock([
+            stackRow(5, 0x80000050, nop),           // 11
+            stackRow(5, 0x80000054, nop, 1 << 9),   // 12: 中断事件
+            stackRow(5, 0x80002000, nop),           // 13
+            stackRow(5, 0x80002004, mret)           // 14
+        ])
+    );
+    try {
+        await trace.done;
+        await trace.prepare(14);
+        const frames = cycle => trace.callStackAt(cycle).frames;
+        assert.deepEqual(frames(2).map(frame => frame.site.pc),
+            ['0x0000000080000000', '0x0000000080000010']);
+        assert.deepEqual(frames(4).map(frame => frame.site.pc),
+            ['0x0000000080000000', '0x0000000080000014', '0x0000000080000020']);
+        assert.equal(frames(4)[2].entry.kind, 'call');
+
+        // 读取器跨越数据块时从块的起始调用栈继续，回退时重放当前块。
+        assert.deepEqual(frames(5).map(frame => frame.site.pc),
+            ['0x0000000080000000', '0x0000000080000024']);
+        assert.deepEqual(frames(6).map(frame => frame.site.pc),
+            ['0x0000000080000000', '0x0000000080000028', '0x0000000080000028']);
+        assert.equal(frames(6)[2].entry.kind, 'mret');
+        assert.deepEqual(frames(4).map(frame => frame.site.pc),
+            ['0x0000000080000000', '0x0000000080000014', '0x0000000080000020']);
+
+        assert.deepEqual(frames(7).map(frame => frame.site.pc), ['0x0000000080000040']);
+        assert.deepEqual(frames(9).map(frame => frame.site.pc),
+            ['0x0000000080000044', '0x0000000080001000']);
+        assert.equal(frames(9)[1].entry.kind, 'trap');
+        assert.equal(frames(9)[1].entry.site.pc, '0x0000000080000044');
+        assert.deepEqual(frames(10).map(frame => frame.site.pc), ['0x0000000080001004']);
+
+        assert.deepEqual(frames(12).map(frame => frame.site.pc),
+            ['0x0000000080000054', '0x0000000080000054']);
+        assert.equal(frames(12)[1].entry.kind, 'trap');
+        assert.deepEqual(frames(13).map(frame => frame.site.pc),
+            ['0x0000000080000054', '0x0000000080002000']);
+        assert.deepEqual(frames(14).map(frame => frame.site.pc), ['0x0000000080002004']);
+    } finally {
+        await trace.close();
+    }
+});
+
+test('logical call stack records the privilege of each active frame', async () => {
+    const eventField = 8;
+    const call = 0x000000ef;
+    const ecall = 0x00000073;
+    const mret = 0x30200073;
+    const sret = 0x10200073;
+    const nop = 0x00000013;
+    const userFlags = 0;
+    const machineFlags = 3 | (3 << 12);
+    const trapToSupervisor = 1 << 12;
+    const sretToUser = 1;
+    const stackRow = (flags, state, pc, insn) => row(flags, 0n, [[wbState, [state, pc, insn]]]);
+    const trace = await openTrace(encodeBlock([
+        stackRow(userFlags, 5, 0x1000, call),            // 1: U 模式调用
+        stackRow(userFlags, 5, 0x1004, nop),             // 2
+        stackRow(trapToSupervisor, 6, 0x1008, ecall),    // 3: U → S 陷阱
+        stackRow(supervisor, 5, 0x80001000, nop),        // 4: S 模式处理代码
+        stackRow(sretToUser, 5, 0x80001004, sret),       // 5: 返回 U 模式
+        stackRow(userFlags, 5, 0x100c, 0x00008067),      // 6: U 模式返回，退出用户帧
+        stackRow(machineFlags, 5, 0x80000000, call),     // 7: M 模式调用
+        stackRow(3 | (1 << 12), 5, 0x80000004, mret)     // 8: M → S mret
+    ]));
+    try {
+        await trace.done;
+        await trace.prepare(8);
+        const privileges = cycle => trace.callStackAt(cycle).frames.map(frame => frame.priv);
+        assert.deepEqual(privileges(2), [0, 0]);
+        assert.deepEqual(privileges(3), [0, 0, 1]);
+        assert.deepEqual(privileges(4), [0, 0, 1]);
+        assert.deepEqual(privileges(5), [0, 0]);
+        assert.deepEqual(privileges(6), [0]);
+        assert.deepEqual(privileges(7), [3, 3]);
+        assert.deepEqual(privileges(8), [3, 3, 1]);
+    } finally {
+        await trace.close();
+    }
+});
+
+test('call stack top frame shows the fetched instruction while a new frame has not retired', async () => {
+    const call = 0x000000ef;
+    const ret = 0x00008067;
+    const nop = 0x00000013;
+    const stackRow = (ifPc, ifInsn, wbPc, wbInsn) => row(supervisor, 0n, [
+        [ifState, [1, ifPc, ifInsn]],
+        ...(wbInsn === undefined ? [] : [[wbState, [5, wbPc, wbInsn]]])
+    ]);
+    const trace = await openTrace(
+        encodeBlock([stackRow(0x2000, nop, 0x1000, call)]),  // 1: 调用退休，取指已在被调函数
+        encodeBlock([
+            stackRow(0x2004, nop),                         // 2: 尚无退休指令
+            stackRow(0x2008, nop, 0x2000, nop),            // 3: 被调函数首条指令退休
+            stackRow(0x1004, nop, 0x2004, ret),            // 4: 返回退休，取指回到调用者
+            stackRow(0x1008, nop),                         // 5: 尚无退休指令
+            stackRow(0x100c, nop, 0x1004, nop)             // 6: 调用者继续退休
+        ])
+    );
+    try {
+        await trace.done;
+        await trace.prepare(6);
+        const sites = cycle => trace.callStackAt(cycle).frames.map(frame => frame.site?.pc);
+        assert.deepEqual(sites(1), ['0x0000000000001000', '0x0000000000002000']);
+        assert.deepEqual(sites(2), ['0x0000000000001000', '0x0000000000002004']);
+        assert.deepEqual(sites(3), ['0x0000000000001000', '0x0000000000002000']);
+        assert.deepEqual(sites(4), ['0x0000000000001004']);
+        assert.deepEqual(sites(5), ['0x0000000000001008']);
+        assert.deepEqual(sites(6), ['0x0000000000001004']);
+    } finally {
+        await trace.close();
+    }
+});

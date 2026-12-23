@@ -173,6 +173,92 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
     const blocks = [];
     const blockCache = new Map();
     const frameCache = new Map();
+    // Persistent, hash-consed logical call stack. Each node describes one frame
+    // pushed by a call, trap, or mret entry; zero is the empty stack.
+    const stackNodes = [{parent: 0, kind: 'root', pcLow: 0, pcHigh: 0, insn: 0, priv: 0}];
+    const stackNodeIndex = new Map();
+
+    function internStackNode(parent, kind, pcLow, pcHigh, insn, priv) {
+        const key = parent + ':' + kind + ':' + pcLow + ':' + pcHigh + ':' + insn + ':' + priv;
+        let id = stackNodeIndex.get(key);
+        if (id === undefined) {
+            id = stackNodes.length;
+            stackNodes.push({parent, kind, pcLow, pcHigh, insn, priv});
+            stackNodeIndex.set(key, id);
+        }
+        return id;
+    }
+
+    function stackControlEvent(insn) {
+        if (insn === 0x00008067) return 'ret';
+        if (insn === 0x30200073) return 'mret';
+        if (insn === 0x10200073) return 'sret';
+        const opcode = insn & 0x7f;
+        const rd = (insn >>> 7) & 31;
+        if (opcode === 0x6f) return rd === 1 || rd === 5 ? 'call' : null;
+        if (opcode === 0x67 && ((insn >>> 12) & 7) === 0 && (rd === 1 || rd === 5))
+            return 'call';
+        return null;
+    }
+
+    function leaveTrapNode(node) {
+        for (let current = node; current; current = stackNodes[current].parent) {
+            if (stackNodes[current].kind === 'trap') return stackNodes[current].parent;
+        }
+        return null;
+    }
+
+    function applyStackRow(state, writeback, event, pcLow, pcHigh, insn, startPriv, endPriv) {
+        let rowEvent = null;
+        if (writeback === 5) {
+            state.hasLast = true;
+            state.lastPcLow = pcLow;
+            state.lastPcHigh = pcHigh;
+            state.lastInsn = insn;
+            state.lastPriv = startPriv;
+            state.topStale = false;
+            const action = stackControlEvent(insn);
+            if (action === 'call') {
+                state.node = internStackNode(state.node, 'call', pcLow, pcHigh, insn, startPriv);
+                state.topStale = true;
+                rowEvent = 'call';
+            } else if (action === 'ret') {
+                const top = state.node && stackNodes[state.node];
+                if (top && (top.kind === 'call' || top.kind === 'mret'))
+                    state.node = top.parent;
+                state.topStale = true;
+                rowEvent = 'ret';
+            } else if (action === 'mret' || action === 'sret') {
+                const outer = leaveTrapNode(state.node);
+                if (outer !== null) state.node = outer;
+                else if (action === 'mret')
+                    state.node = internStackNode(state.node, 'mret', pcLow, pcHigh, insn, startPriv);
+                else
+                    state.node = 0;
+                state.topStale = true;
+                rowEvent = action;
+            }
+        }
+        if (writeback === 6) {
+            state.node = internStackNode(state.node, 'trap', pcLow, pcHigh, insn, startPriv);
+            state.topStale = true;
+            rowEvent = 'trap';
+        } else if ((event >>> 9) & 127) {
+            const trapLow = state.hasLast ? state.lastPcLow : pcLow;
+            const trapHigh = state.hasLast ? state.lastPcHigh : pcHigh;
+            const trapInsn = state.hasLast ? state.lastInsn : insn;
+            const trapPriv = state.hasLast ? state.lastPriv : startPriv;
+            state.node = internStackNode(state.node, 'trap', trapLow, trapHigh, trapInsn, trapPriv);
+            state.topStale = true;
+            rowEvent = 'trap';
+        }
+        state.currentPriv = endPriv;
+        return rowEvent;
+    }
+
+    function stackSite(pcLow, pcHigh, insn) {
+        return {pc: word(wide(pcLow, pcHigh)), insn: hex(insn, 8)};
+    }
     const pageCache = new Map();
     const instructionGroups = new Map();
     let instructionCount = 0;
@@ -345,9 +431,25 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         block.registersBefore = registerCheckpoint.slice();
         block.retiredWords = new Uint32Array(Math.ceil(count / 32));
         block.retiredPrefix = new Uint16Array(block.retiredWords.length);
+        block.stackBefore = indexState.stackNode;
+        block.hasRetiredBefore = indexState.stackHasLast;
+        block.lastPcLow = indexState.stackLastPcLow;
+        block.lastPcHigh = indexState.stackLastPcHigh;
+        block.lastInsn = indexState.stackLastInsn;
+        block.lastPriv = indexState.stackLastPriv;
+        block.topStaleBefore = indexState.stackTopStale;
         const writeback = decodeColumn(bytes, base, block, wbState, scratch[0]);
         const events = decodeColumn(bytes, base, block, eventField, scratch[1]);
         const writes = decodeColumn(bytes, base, block, writeField, scratch[2]);
+        const wbPcs = decodeColumn(bytes, base, block, wbState + 1, scratch[6]);
+        const wbInsns = decodeColumn(bytes, base, block, wbState + 2, scratch[7]);
+        const flags = decodeColumn(bytes, base, block, 2, scratch[8]);
+        const stackState = {
+            node: indexState.stackNode, hasLast: indexState.stackHasLast,
+            lastPcLow: indexState.stackLastPcLow, lastPcHigh: indexState.stackLastPcHigh,
+            lastInsn: indexState.stackLastInsn, lastPriv: indexState.stackLastPriv,
+            currentPriv: indexState.stackCurrentPriv, topStale: indexState.stackTopStale
+        };
         for (let row = 0; row < count; row += 1) {
             const event = events[row];
             if (events[row + count] || event >>> (predicts ? 25 : 18)) throw new Error('RVT 帧标记无效');
@@ -370,11 +472,21 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
                     registerCheckpoint[rd + 32] = xlen === 64 ? writes[row + count] : 0;
                 }
             }
+            applyStackRow(stackState, writeback[row], event,
+                wbPcs[row], wbPcs[row + count], wbInsns[row] >>> 0,
+                flags[row] & 3, (flags[row] >> privilegeShift) & 3);
         }
+        indexState.stackNode = stackState.node;
+        indexState.stackHasLast = stackState.hasLast;
+        indexState.stackLastPcLow = stackState.lastPcLow;
+        indexState.stackLastPcHigh = stackState.lastPcHigh;
+        indexState.stackLastInsn = stackState.lastInsn;
+        indexState.stackLastPriv = stackState.lastPriv;
+        indexState.stackCurrentPriv = stackState.currentPriv;
+        indexState.stackTopStale = stackState.topStale;
         indexUart(bytes, base, block, scratch, writeback, events, writes);
         indexState.retired = retired;
 
-        const flags = decodeColumn(bytes, base, block, 2, scratch[3]);
         let privilege = (flags[0] >> privilegeShift) & 3;
         let privilegeChanges = 0;
         block.firstPrivilege = privilege;
@@ -501,7 +613,15 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
             wbMissRows: new Uint16Array(blockSize),
             privilegeRows: new Uint16Array(blockSize),
             registerCheckpoint: new Uint32Array(64),
-            scratch: Array.from({length: 6}, () => new Uint32Array(blockSize * 2))
+            stackNode: 0,
+            stackHasLast: false,
+            stackLastPcLow: 0,
+            stackLastPcHigh: 0,
+            stackLastInsn: 0,
+            stackLastPriv: 0,
+            stackCurrentPriv: 0,
+            stackTopStale: true,
+            scratch: Array.from({length: 9}, () => new Uint32Array(blockSize * 2))
         };
         let indexedCycles = 0;
         let pageId = 0;
@@ -783,6 +903,74 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         return Array.from({length: 32}, (_, rd) => wide(entry.registers[rd], entry.registers[rd + 32]));
     }
 
+    function callStackAt(cycle) {
+        const block = blockAt(cycle);
+        const entry = blockEntry(block);
+        const row = cycle - block.start;
+        if (entry.stackThrough === undefined || row < entry.stackThrough) {
+            entry.stackState = {
+                node: block.stackBefore,
+                hasLast: block.hasRetiredBefore,
+                lastPcLow: block.lastPcLow,
+                lastPcHigh: block.lastPcHigh,
+                lastInsn: block.lastInsn,
+                lastPriv: block.lastPriv,
+                currentPriv: 0,
+                topStale: block.topStaleBefore
+            };
+            entry.stackThrough = -1;
+            entry.stackRowEvent = null;
+        }
+        const state = entry.stackState;
+        const states = columnAt(entry, wbState);
+        const events = columnAt(entry, eventField);
+        const pcs = columnAt(entry, wbState + 1);
+        const insns = columnAt(entry, wbState + 2);
+        const flags = columnAt(entry, 2);
+        const {count} = block;
+        for (let index = entry.stackThrough + 1; index <= row; index += 1) {
+            entry.stackRowEvent = applyStackRow(state, states[index], events[index],
+                pcs[index], pcs[index + count], insns[index] >>> 0,
+                flags[index] & 3, (flags[index] >> privilegeShift) & 3);
+        }
+        entry.stackThrough = row;
+
+        const chain = [];
+        for (let id = state.node; id; id = stackNodes[id].parent) chain.push(id);
+        chain.reverse();
+        const siteOf = id => stackSite(stackNodes[id].pcLow, stackNodes[id].pcHigh,
+            stackNodes[id].insn);
+        let fetched = null;
+        const ifState = columnAt(entry, stageStart)[row];
+        if (ifState === 1) {
+            const ifPcs = columnAt(entry, stageStart + 1);
+            const ifInsns = columnAt(entry, stageStart + 2);
+            fetched = stackSite(ifPcs[row], ifPcs[row + count], ifInsns[row] >>> 0);
+        }
+        const current = state.topStale && fetched ? fetched
+            : state.hasLast ? stackSite(state.lastPcLow, state.lastPcHigh, state.lastInsn)
+            : fetched;
+        const frames = [];
+        if (!chain.length) {
+            frames.push({site: current, entry: null, depth: 0, priv: state.currentPriv});
+        } else {
+            frames.push({site: siteOf(chain[0]), entry: null, depth: 0,
+                priv: stackNodes[chain[0]].priv});
+            for (let index = 0; index < chain.length; index += 1) {
+                const id = chain[index];
+                const node = stackNodes[id];
+                const top = index === chain.length - 1;
+                frames.push({
+                    site: top ? current : siteOf(chain[index + 1]),
+                    entry: {kind: node.kind, site: siteOf(id)},
+                    depth: index + 1,
+                    priv: top ? state.currentPriv : stackNodes[chain[index + 1]].priv
+                });
+            }
+        }
+        return {frames, event: entry.stackRowEvent};
+    }
+
     function readStage(value, index, space) {
         const start = stageStart + index * stageWidth;
         const state = Number(value(start));
@@ -1006,7 +1194,7 @@ async function readRvtTrace(file, {signal, onProgress} = {}) {
         get cycleCount() { return cycleCount; },
         get instructionCount() { return instructionCount; },
         uartEvents, xlen, firstPc, branchPrediction, retiredAt, privilegeAt, forEachPrivilegeChange,
-        branchStatsAt, branchStateAt, branchTableAt,
+        branchStatsAt, branchStateAt, branchTableAt, callStackAt,
         isPrepared, prepare, frameAt, registersAt, instructionGroups, scanUserRuns, done, close
     };
 }

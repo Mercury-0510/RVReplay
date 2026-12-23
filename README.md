@@ -10,16 +10,20 @@ RVReplay 是用 C 实现的 RISC-V 五级流水线模拟器，支持在浏览器
 
 ![Donut 回放演示：左侧源码跟随执行位置，UART 终端逐行绘制字符画，右侧显示流水线和寄存器](docs/pic/cpu-trace-preview-terminal.gif)
 
+**底栏调用栈与特权级着色**
+
+![RVReplay 底栏调用栈展示函数调用链，各帧按 U、S、M 特权级整框着色](docs/pic/cpu-trace-preview-stacks.gif)
+
 [在线回放器](https://mercury-0510.github.io/RVReplay/) · [回放器说明](tools/README.md)
 
 ## 浏览器回放
 
-打开 `tools/trace_view.html`，导入 `.rvt` 轨迹即可查看流水线和反汇编。导入配套的 `.rvs` 源码包可定位源码行，导入 ELF 镜像可补全未执行的指令。
+打开 `tools/trace_view.html`，导入 `.rvt` 轨迹即可查看流水线、反汇编和逻辑调用栈。导入配套的 `.rvs` 源码包可定位源码行并在调用栈中显示函数名，导入 ELF 镜像可补全未执行的指令。
 
 - **播放**　空格播放或暂停，`←` / `→` 单步，输入周期号后回车跳转。
 - **调速**　用 `Ctrl+←` / `Ctrl+→` 切换 1、3、30、120、1000 拍/秒。
 - **终端**　点击「终端显示」同步查看串口输出、光标和程序已读输入。浮窗可拖动、滚动，只读。
-- **分析**　点选流水段查看指令和锁存值，结合 CPI 图、分支预测和控制状态分析停顿。
+- **分析**　点选流水段查看指令和锁存值，结合 CPI 图、分支预测、控制状态和底栏调用栈分析执行过程。
 
 ## 快速开始
 
@@ -97,7 +101,7 @@ mkdir -p out/traces
 
 **3. 在浏览器查看**
 
-打开 `tools/trace_view.html` 或[在线回放器](https://mercury-0510.github.io/RVReplay/)，点「导入轨迹」选择 `out/traces/xv6-main.rvt`，再点「导入源码包」选择 `out/sources/xv6.rvs`。
+打开 `tools/trace_view.html` 或[在线回放器](https://mercury-0510.github.io/RVReplay/)，点「导入轨迹」选择 `out/traces/xv6-main.rvt`，再点「导入源码包」选择 `out/sources/xv6.rvs`。需要跟踪用户态时，先用 `./programs/xv6/prepare-user-sources.sh` 生成全部用户态源码包（含 `initcode.rvs`）。
 
 底栏跳转到第 `113` 拍，源码视图保持「自动（默认 WB）」，应高亮 `kernel/main.c` 第 `12` 行。切到「汇编」，同一拍带 WB 标记的是 `0x800015b8`，点选流水段可查看地址、指令和锁存值。
 
@@ -183,7 +187,7 @@ python3 tools/disasm.py program.bin --xlen 32 --base 0x80000000
 
 - **平台**：面向 Linux（POSIX），未完整适配 Windows；除轨迹写出外的系统层（UART、VirtIO、信号等）仍依赖 POSIX。轨迹写在支持 C11 `<threads.h>` 的平台（如 glibc 2.28+）异步执行，Windows、macOS 等自动回退为单线程同步写出（未实测）。
 - **编译**：CMake 3.20+，GCC 或 Clang，严格 C11（`-std=c11 -Wall -Wextra -Werror`）。RV32/RV64 均支持并通过测试；`ENABLE_TRACE=ON` 需要 zlib 开发库，`OFF` 不需要。
-- **工具**：源码回放需要 Python 3.6+ 与支持 RISC-V 的 GNU `addr2line`；准备 xv6 源码需要 Git 和网络；Node 测试需要 Node 18+；回放页需要支持 ES2020 的现代浏览器。
+- **工具**：源码回放需要 Python 3.6+ 与支持 RISC-V 的 GNU `addr2line`；准备 xv6 源码需要 Git 和网络，打包 `initcode` 需要 RISC-V GCC 和 binutils；Node 测试需要 Node 18+；回放页需要支持 ES2020 的现代浏览器。
 - **镜像**：小端 ELF（可含 DWARF）或裸二进制；主机端序已做非小端兜底（未实测）。
 
 ## 测试
@@ -195,7 +199,7 @@ ctest --test-dir build --output-on-failure
 node --test tests/test_rvt_viewer.cjs
 ```
 
-CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的地址空间分组、特权级索引、源码包匹配和 UART 终端回放。安装带提交日志的 Spike 后，可用 `python3 tools/spike_compare.py` 按退休指令、异常和中断逐条比对架构结果。
+CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的地址空间分组、特权级索引、源码包匹配、调用栈重建和 UART 终端回放。安装带提交日志的 Spike 后，可用 `python3 tools/spike_compare.py` 按退休指令、异常和中断逐条比对架构结果。
 
 ## 运行产物
 

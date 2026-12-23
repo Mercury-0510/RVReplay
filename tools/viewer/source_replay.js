@@ -227,6 +227,7 @@ function createSourceReplay(panel) {
     let bundle;
     let userSources;
     let matchingUserSources;
+    let userBundles;
     let shownImage;
     let frame;
     let selectedStage;
@@ -421,13 +422,37 @@ function createSourceReplay(panel) {
     viewport.addEventListener('scroll', draw);
     new ResizeObserver(locate).observe(viewport);
     setBundle(null);
-    function setUserSources(resolver, pending = false) {
+    function setUserSources(resolver, pending = false, bundles) {
         userSources = resolver;
         matchingUserSources = pending;
+        userBundles = bundles;
         lastInstruction = lastMapping = null;
         if (!bundle && !resolver && !pending) setBundle(null);
         else show();
     }
 
-    return {show, setBundle, setUserSources};
+    function resolveSite(site, frame, group) {
+        if (!site?.pc || !site.insn) return null;
+        if (bundle) {
+            const found = bundle.lookup(site.pc, site.insn);
+            if (found) return found;
+        }
+        if (userSources && frame && group !== undefined && group !== rvtUnknownGroup) {
+            const mapping = userSources({cycle: frame.cycle}, {group});
+            if (mapping) {
+                const found = mapping.link === undefined
+                    ? mapping.bundle.lookup(site.pc, site.insn)
+                    : mapping.bundle.lookupLinked(mapping.link + BigInt(site.pc) - mapping.start,
+                        Number(site.insn));
+                if (found) return found;
+            }
+        }
+        for (const candidate of userBundles ?? []) {
+            const found = candidate.lookup(site.pc, site.insn);
+            if (found) return found;
+        }
+        return null;
+    }
+
+    return {show, setBundle, setUserSources, resolveSite};
 }
