@@ -200,3 +200,7 @@ CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的
 ## 运行产物
 
 `out/` 用于存放生成物：`sources/` 是源码检出与 RVS 源码包，`traces/` 是 RVT 轨迹（Spike 差分轨迹在 `spike/` 子目录），`xv6/run/` 是 xv6 可写镜像与运行记录，`spike/` 存放 Spike 日志与差分结果。
+
+## HDL 协同仿真与结果回放
+
+运行 `make -C hdl report` 可生成 [硬件验证](hdl/README.md) 的逐拍 CSV、汇总表与离线 HTML 图表。仅验证 RV32IMA 裸机子集，原有模拟器构建不依赖 Verilator。
