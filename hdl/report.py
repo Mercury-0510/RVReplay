@@ -35,7 +35,7 @@ html = ["""<!doctype html><meta charset="utf-8"><title>RVReplay HDL</title>
 b,i{display:inline-block;background:#057b75;height:16px;margin:1px}
 span{display:inline-block;width:100px}td,th{padding:5px 9px;text-align:left}
 tr:nth-child(even){background:#eef5f6}</style>
-<h1>RVReplay · RV32IMA 硬件验证</h1><h2>访存等待与程序总周期</h2>"""]
+<h1>RVReplay · RV{width}IMA 硬件验证</h1><h2>访存等待与程序总周期</h2>"""]
 for w, cycles in sorted(sweep):
     html.append(f"<div><span>等待 {w} 拍</span><b style='width:{cycles*10}px'></b> {cycles} 拍</div>")
 html.append("<h2>七指令程序逐拍信号</h2><p>每次访存等待 2 拍。每格一拍，悬停显示周期。</p>")
@@ -51,4 +51,4 @@ for title in "对照 编号 等待 总拍 相关 访存 执行 冲刷 提交 写
 html.append("</tr>")
 for row in summary:
     html.append("<tr>" + "".join(f"<td>{escape(str(v))}</td>" for v in row) + "</tr>")
-(out / "report.html").write_text("".join(html) + "</table>", encoding="utf-8")
+(out / "report.html").write_text("".join(html).replace("{width}", sys.argv[2] if len(sys.argv)>2 else "32") + "</table>", encoding="utf-8")

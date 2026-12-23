@@ -11,7 +11,7 @@ extern "C" {
 #include <vector>
 
 namespace {
-constexpr uint32_t base = 0x80000000;
+constexpr uint64_t base = RISCV_XLEN == 64 ? 0x180000000ULL : 0x80000000ULL;
 constexpr uint32_t I(unsigned op, unsigned rd, unsigned f, unsigned a, unsigned imm)
 {
     return ((imm & 4095) << 20) | (a << 15) | (f << 12) | (rd << 7) | op;
@@ -34,7 +34,8 @@ constexpr uint32_t A(unsigned op, unsigned rd, unsigned a, unsigned b)
 }
 
 struct Run {
-    std::array<uint32_t, 32> registers{};
+    std::array<uint64_t, 32> registers{};
+    uint64_t trap = UINT64_MAX, tval = 0;
     unsigned cycles = 0, raw = 0, ex = 0, wait = 0, writes = 0;
 };
 
@@ -80,24 +81,24 @@ Run run(const std::string &name, const std::vector<uint32_t> &program, bool comp
         };
 
         rtl.eval();
-        const uint32_t index = (rtl.fetch_pc - base) / 4;
+        const uint64_t index = (rtl.fetch_pc - base) / 4;
         rtl.imem_end = index == program.size();
         rtl.imem_fault = index >= program.size();
         rtl.imem_data = index < program.size() ? program[index] : 0;
         rtl.eval();
 
         const unsigned width = 1u << rtl.mem_size;
-        const uint32_t addr = rtl.mem_addr;
-        rtl.mem_fault = uint64_t(addr) + width > ram.size();
+        const uint64_t addr = rtl.mem_addr;
+        rtl.mem_fault = addr > ram.size() - width;
         rtl.mem_ready = waiting == response_wait;
         rtl.mem_rdata = 0;
         if (rtl.mem_valid && !rtl.mem_fault)
             for (unsigned i = 0; i < width; ++i)
-                rtl.mem_rdata |= uint32_t(ram[addr + i]) << (8 * i);
+                rtl.mem_rdata |= uint64_t(ram[addr + i]) << (8 * i);
         rtl.eval();
 
         const bool committed = rtl.commit_valid;
-        const uint32_t commit_pc = rtl.commit_pc;
+        const uint64_t commit_pc = rtl.commit_pc;
         const uint32_t commit_insn = rtl.commit_insn;
         const CPUStage old_wb = core.commit;
         result.raw += rtl.stall_raw;
@@ -158,7 +159,12 @@ Run run(const std::string &name, const std::vector<uint32_t> &program, bool comp
                 const auto &stage = *stages[i];
                 check(std::string(stage_names[i]) + " valid", (rtl.stage_valid >> i) & 1, stage.has_data);
                 if (stage.has_data) {
-                    check(std::string(stage_names[i]) + " PC", rtl.stage_pc[i], stage.latch.pc);
+#if RISCV_XLEN == 64
+                    const uint64_t stage_pc = rtl.stage_pc[2*i] | (uint64_t(rtl.stage_pc[2*i+1]) << 32);
+#else
+                    const uint32_t stage_pc = rtl.stage_pc[i];
+#endif
+                    check(std::string(stage_names[i]) + " PC", stage_pc, stage.latch.pc);
                     check(std::string(stage_names[i]) + " instruction", rtl.stage_insn[i], stage.latch.insn);
                 }
             }
@@ -179,7 +185,13 @@ Run run(const std::string &name, const std::vector<uint32_t> &program, bool comp
             if (compare) check("x" + std::to_string(i), rtl.debug_value, cpu.regs[i]);
         }
 
-        if (rtl.done) return result;
+        if (rtl.done) {
+            if (rtl.trapped) {
+                result.trap = rtl.trap_cause;
+                result.tval = rtl.trap_value;
+            }
+            return result;
+        }
     }
     mismatch(name, 5000, "completion", 0, 1);
 }
@@ -279,6 +291,48 @@ int main(int argc, char **argv)
         {I(3, 1, 2, 0, 0), I(0x13, 1, 0, 0, 9), R(2, 0, 1, 1)});
     expect("youngest writer", shadow.registers[2], 18);
     expect("no false stall", shadow.raw, 0);
+#if RISCV_XLEN == 64
+    const Run wide = run("SD LD LW LWU and high shifts", {
+        I(0x13, 1, 0, 0, -1), S(3, 0, 1, 8), I(3, 2, 3, 0, 8),
+        I(3, 3, 2, 0, 8), I(3, 4, 6, 0, 8), I(0x13, 5, 1, 1, 63),
+        I(0x13, 6, 5, 5, 63), I(0x13, 7, 5, 5, 0x43f)});
+    expect("LD", wide.registers[2], UINT64_MAX);
+    expect("LW", wide.registers[3], UINT64_MAX);
+    expect("LWU", wide.registers[4], UINT32_MAX);
+    expect("SLLI", wide.registers[5], uint64_t(1) << 63);
+    expect("SRLI", wide.registers[6], 1);
+    expect("SRAI", wide.registers[7], UINT64_MAX);
+
+    std::vector<uint32_t> words = {I(0x13, 1, 0, 0, -1), I(0x1b, 2, 1, 1, 31),
+        I(0x1b, 3, 5, 2, 31), I(0x1b, 4, 5, 2, 0x41f), I(0x1b, 5, 0, 2, -1)};
+    for (unsigned f : {0, 1, 5}) words.push_back(R(6, f, 2, 3) | 8);
+    for (unsigned f : {0, 5}) words.push_back(R(7, f, 2, 3, 32) | 8);
+    for (unsigned f : {0, 4, 5, 6, 7})
+        for (unsigned b : {0, 1, 5}) words.push_back(R(8 + f, f, 2, b, 1) | 8);
+    const Run w = run("RV64 word operations", words);
+    expect("SLLIW", w.registers[2], 0xffffffff80000000ULL);
+    expect("SRLIW", w.registers[3], 1);
+    expect("SRAIW", w.registers[4], UINT64_MAX);
+    expect("ADDIW overflow", w.registers[5], 0x7fffffff);
+
+    const auto D = [](unsigned op, unsigned rd, unsigned rs) { return A(op, rd, 0, rs) | 0x1000; };
+    std::vector<uint32_t> doubles = {I(0x13, 1, 0, 0, -1), D(2, 2, 0), D(3, 3, 1),
+        D(2, 4, 0), S(0, 0, 0, 7), 0x0000000f, D(3, 5, 1)};
+    for (unsigned op : {0, 1, 4, 8, 12, 16, 20, 24, 28}) doubles.push_back(D(op, 6, 1));
+    const Run atom = run("LR.D SC.D and all AMO.D", doubles);
+    expect("SC.D success", atom.registers[3], 0);
+    expect("LR.D full width", atom.registers[4], UINT64_MAX);
+    expect("byte 7 invalidates LR.D", atom.registers[5], 1);
+    const Run high = run("high address fault", {I(0x13, 1, 0, 0, 1),
+        I(0x13, 1, 1, 1, 32), S(3, 1, 1, 0)});
+    expect("no address truncation", high.writes, 0);
+    expect("store access fault", high.trap, 7);
+    expect("full fault address", high.tval, 1ULL << 32);
+    expect("LD misaligned", run("unaligned LD", {I(3, 1, 3, 0, 4)}).trap, 4);
+    expect("SD misaligned", run("unaligned SD", {S(3, 0, 0, 4)}).trap, 6);
+    const Run pc = run("high PC AUIPC", {0x00000097});
+    expect("high PC", pc.registers[1], base);
+#endif
     std::cout << "PASS cycle-by-cycle C/RTL comparisons, including " << random.size()
-              << " RV32I/M instructions over " << random_result.cycles << " cycles\n";
+              << " RV" << RISCV_XLEN << "I/M instructions over " << random_result.cycles << " cycles\n";
 }

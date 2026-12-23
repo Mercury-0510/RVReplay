@@ -203,4 +203,4 @@ CTest 覆盖模拟器、设备和命令行工具，Node 测试覆盖回放页的
 
 ## HDL 协同仿真与结果回放
 
-运行 `make -C hdl report` 可生成 [硬件验证](hdl/README.md) 的逐拍 CSV、汇总表与离线 HTML 图表。仅验证 RV32IMA 裸机子集，原有模拟器构建不依赖 Verilator。
+运行 `make -C hdl report` 可生成 [硬件验证](hdl/README.md) 的逐拍 CSV、汇总表与离线 HTML 图表。默认验证 RV32IMA 裸机子集，运行 `make -C hdl XLEN=64 report` 验证 RV64IMA 裸机子集，原有模拟器构建不依赖 Verilator。
