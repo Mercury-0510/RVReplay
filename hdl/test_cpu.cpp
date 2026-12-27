@@ -6,6 +6,7 @@ extern "C" {
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <sstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -76,8 +77,17 @@ Run run(const std::string &name, const std::vector<uint32_t> &program, bool comp
     unsigned waiting = 0;
     Run result;
     for (unsigned cycle = 1; cycle <= 5000; ++cycle) {
+        std::ostringstream snapshot;
+        std::string first;
+        uint64_t got = 0, want = 0;
         const auto check = [&](const std::string &field, uint64_t actual, uint64_t expected) {
-            if (actual != expected) mismatch(name, cycle, field, actual, expected);
+            if (trace && (field.rfind("RAM byte ", 0) != 0 || actual || expected))
+                snapshot << '\t' << field << '\t' << std::hex << expected << '\t' << actual;
+            if (actual != expected && first.empty()) {
+                first = field;
+                got = actual;
+                want = expected;
+            }
         };
 
         rtl.eval();
@@ -185,6 +195,9 @@ Run run(const std::string &name, const std::vector<uint32_t> &program, bool comp
             if (compare) check("x" + std::to_string(i), rtl.debug_value, cpu.regs[i]);
         }
 
+        if (compare && trace)
+            std::cout << "PAIR\t" << id << '\t' << cycle << '\t' << name << snapshot.str() << '\n';
+        if (!first.empty()) mismatch(name, cycle, first, got, want);
         if (rtl.done) {
             if (rtl.trapped) {
                 result.trap = rtl.trap_cause;
