@@ -41,7 +41,9 @@ $(BUILD)/timing/Vrv32ima: rv32ima.sv test_cpu.cpp $(CORE_OBJ) Makefile
 
 .PHONY: report
 report: $(BUILD)/compare/Vrv32ima $(BUILD)/timing/Vrv32ima
-	HDL_TRACE=1 $< > $(BUILD)/trace.log
+	@status=0; HDL_TRACE=1 $< > $(BUILD)/trace.log || status=$$?; \
+	python3 compare.py $(BUILD)/compare.html $(XLEN)=$(BUILD)/trace.log || exit 1; \
+	exit $$status
 	HDL_TRACE=1 $(BUILD)/timing/Vrv32ima --wait-and-forward >> $(BUILD)/trace.log
 	python3 report.py $(BUILD) $(XLEN) < $(BUILD)/trace.log
 	grep '^PASS' $(BUILD)/trace.log

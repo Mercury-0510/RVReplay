@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RVReplay · 软硬件逐拍比对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f4f7;color:#17364b;font:15px/1.55 "Microsoft YaHei",sans-serif}
+main,header>div{max-width:1240px;margin:auto;padding:18px 26px}
+header{background:#102e44;color:white}header>div,.row,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+strong{font:700 23px Consolas,monospace;color:#78dfce}h1{font-size:18px;margin:0;font-weight:500}
+small,.note{color:#536d80;font-size:13px}header small{color:#bfd2dd}
+.push{margin-left:auto}button,select,input{font:inherit;border:1px solid #c8d6df;background:white;border-radius:6px;color:inherit;padding:7px 12px;max-width:100%}
+button,select{cursor:pointer}button:hover{background:#e6f5f2}button:disabled{opacity:.5;cursor:default}#play,#jump:not(:disabled){background:#00796f;color:white;border-color:#00796f}#jump:not(:disabled){background:#ad343c}
+section{background:white;border:1px solid #d8e2e9;border-radius:10px;margin:14px 0;overflow:hidden}
+.controls{padding:16px 20px}#seek{width:100%;padding:0;accent-color:#00796f;cursor:pointer;margin:12px 0 3px}
+#num{width:79px;font:bold 18px Consolas}#ticks{display:flex;height:12px;gap:1px}#ticks button{flex:1;padding:0;border:none;border-radius:1px;background:#d5e3eb;min-width:0}
+#ticks .event{background:#2c948b}#ticks .stall{background:#e4a03e}#ticks .bad{background:#cd354a}#ticks .here{outline:2px solid #14334b;outline-offset:1px;z-index:1}
+.good{color:#00796f;font-weight:bold}.error{color:#b12f35;font-weight:bold}.legend{margin-top:10px;font-size:13px;color:#527083}
+.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:14px}.grid section{margin:0}
+h2{font-size:16px;margin:0;padding:13px 16px}table{border-collapse:collapse;width:100%;text-align:left;table-layout:fixed}
+th,td{padding:8px 14px;border-top:1px solid #e1e9ee;overflow-wrap:anywhere}
+th{background:#f4f8fb;color:#4d697c;font-size:13px}td{font:15px/1.45 Consolas,monospace}td:first-child{font:14px "Microsoft YaHei",sans-serif}
+td small{display:block;font:13px/1.6 Consolas,monospace;color:#5e7686}
+tr.bad td{background:#fff0ef;color:#ae2238;font-weight:bold}
+.active td{color:#00776b;background:#edf9f6}.empty{color:#8194a4}
+nav{padding:10px 16px}nav button{border:none}nav button.on{background:#ddeeea;color:#056b63;font-weight:bold}
+.scroll{max-height:410px;overflow:auto}thead{position:sticky;top:0}#status{font-size:16px}
+@media(max-width:940px){.grid{grid-template-columns:1fr}main{padding:10px}td,th{padding:7px 6px}.push{margin-left:0}td{font-size:13px}}
+</style>
+<header><div><strong>RVReplay</strong><h1>软硬件逐拍比对</h1><small class="push">C 核心　/　Verilator RTL</small></div></header>
+<main>
+<div class="row"><select id="width" aria-label="位宽"></select><select id="test" aria-label="测试用例"></select><span id="status" class="push" aria-live="polite"></span></div>
+<section class="controls">
+<div class="row"><button id="prev">← 上一拍</button><button id="play">播放</button><button id="next">下一拍 →</button>
+<select id="speed" aria-label="播放速度"><option>1</option><option selected>3</option><option>10</option><option>30</option></select>拍/秒
+<label class="push">第 <input id="num" type="number" min="1"> 拍 <span id="total"></span></label>
+<button id="jump">首个差异</button></div>
+<input id="seek" type="range" min="1" aria-label="选择时钟周期"><div id="ticks"></div>
+<div class="row legend"><span style="color:#00796f">■ 提交</span><span style="color:#925402">■ 停顿或冲刷</span><span class="error">■ 差异</span><span class="push">方向键单步，空格播放或暂停</span></div></section>
+<div class="grid">
+<section><h2>流水线状态　<small>推进后 · IF 显示下一取指地址</small></h2><div id="stages"></div></section>
+<section><h2>本拍事件　<small>边沿前采样，累计数取推进后</small></h2><div id="flags"></div></section>
+</div>
+<section><nav><button class="on">寄存器</button><button>数据内存</button><button>全部字段</button><button>差异字段</button><label class="push"><input id="changed" type="checkbox"> 仅看本拍变化</label></nav>
+<div class="scroll" id="details"></div></section>
+<p class="note">仅显示共同配置的逐拍对照记录。内存按字节显示，双方均为零的字节在日志中省略。访存延迟与单端口争用属于独立硬件测试，见原验证报告。</p>
+</main>
+<script>
+/*DISASM*/
+</script>
+<script>
+const logs=/*DATA*/;
+const $=id=>document.getElementById(id);
+const diff=f=>Object.keys(f).filter(k=>Array.isArray(f[k]));
+const val=(f,k,i)=>Array.isArray(f[k])?f[k][i]:f[k];
+const hex=(s,n=0)=>s==null?'—':'0x'+s.padStart(n,'0');
+const decimal=s=>s==null?'—':parseInt(s,16);
+const names={
+ 'independent':'独立运算','dependencies and taken branch':'数据依赖与跳转',
+ 'load/store widths and signedness':'访存宽度与符号扩展','JAL and JALR links':'JAL / JALR',
+ 'precise exception':'精确异常','all AMO operations and LR/SC':'原子运算与 LR/SC',
+ 'fixed-seed RV32I/M':'固定种子整数与乘除','WB bypass to both operands':'加载结果同时前递给两个源操作数',
+ 'EX shadows older load':'EX 优先于 MEM'
+};
+let frames,pos,first,timer,tab=0,bits;
+const controls=['RAW stall','MEM stall','EX stall','branch flush'];
+const signal=(f,k)=>[0,1].some(i=>val(f,k,i)==='1');
+function stop(){clearInterval(timer);timer=null;$('play').textContent='播放'}
+function loadWidth(){
+ bits=+$('width').value;
+ const cases=logs[bits];
+ $('test').replaceChildren();
+ for(const [id,c] of Object.entries(cases)){
+  const bad=c.frames.some(f=>diff(f).length);
+  $('test').add(new Option((bad?'⚠ ':'')+id.padStart(2,'0')+'　'+((names[c.name]||c.name))+' · '+c.frames.length+' 拍',id));
+ }
+
+ const failed=Object.keys(cases).find(id=>cases[id].frames.some(f=>diff(f).length));
+ const example=Object.keys(cases).find(id=>cases[id].name==='WB bypass to both operands');
+ $('test').value=failed||example||Object.keys(cases)[0];loadTest();
+}
+function loadTest(){
+ stop();frames=logs[bits][$('test').value].frames;
+ first=frames.findIndex(f=>diff(f).length);
+ $('jump').disabled=first<0;$('jump').textContent=first<0?'无差异':'首个差异 · 第 '+(first+1)+' 拍';
+ $('seek').max=$('num').max=frames.length;$('total').textContent='/ '+frames.length;
+ $('ticks').replaceChildren();
+ frames.forEach((f,i)=>{
+  const btn=document.createElement('button');
+  const hits=controls.concat('commit valid').filter(k=>signal(f,k));
+  btn.className=diff(f).length?'bad':controls.some(k=>signal(f,k))?'stall':hits.length?'event':'';
+  btn.title='第 '+(i+1)+' 拍 '+hits.join(' ')+' '+diff(f).join(' ');btn.onclick=()=>manual(i);$('ticks').append(btn);
+ });
+ pos=-1;move(first>=0?first:Math.max(0,frames.findIndex(f=>signal(f,'RAW stall'))));
+}
+function row(label,a,b,bad,active=false){
+ return '<tr class="'+(bad?'bad':active?'active':'')+'"><td>'+label+'</td><td>'+a+'</td><td>'+b+'</td></tr>';
+}
+function table(label,rows,w=30){
+ return '<table><thead><tr><th style="width:'+w+'%">'+label+'</th><th>C 核</th><th>RTL 核</th></tr></thead><tbody>'+rows+'</tbody></table>';
+}
+function stage(f,s,i){
+ const get=k=>val(f,s+' '+k,i);
+ if(get('valid')!=='1')return '<span class="empty">空</span>';
+ const pc=get('PC'),ins=get('instruction');
+ if(!pc||!ins)return '未采集';
+ return disassembleRiscv(parseInt(ins,16),BigInt('0x'+pc),bits)+'<small>'+hex(pc)+' · '+hex(ins,8)+'</small>';
+}
+function move(index){
+ pos=Math.min(frames.length-1,Math.max(0,Math.round(index)||0));
+ if(pos===frames.length-1||(pos===first&&timer))stop();
+ $('ticks').querySelector('.here')?.classList.remove('here');$('ticks').children[pos].classList.add('here');
+ $('num').value=$('seek').value=pos+1;
+ $('prev').disabled=pos===0;$('next').disabled=pos===frames.length-1;
+ const f=frames[pos],errors=diff(f);
+ $('status').className=errors.length?'error':'good';
+ $('status').textContent=errors.length?'本拍 '+errors.length+' 项差异':first<0&&signal(frames.at(-1),'done')?'全部 '+frames.length+' 拍一致':'本拍一致';
+ const both=k=>[0,1].map(i=>val(f,k,i));
+ let pipe=row('IF',...both('IF next PC').map(v=>hex(v)),errors.includes('IF next PC'));
+ for(const s of ['ID','EX','MEM','WB'])pipe+=row(s,stage(f,s,0),stage(f,s,1),errors.some(k=>k.startsWith(s+' ')&&!controls.includes(k)));
+ $('stages').innerHTML=table('阶段',pipe,14);
+ let flags='';
+ for(const [k,label] of Object.entries({'RAW stall':'数据停顿','MEM stall':'访存等待','EX stall':'执行等待','branch flush':'分支冲刷','commit valid':'本拍提交','trap valid':'异常','retired':'累计提交','done':'完成'})){
+  flags+=row(label,...both(k).map(decimal),errors.includes(k),k!=='retired'&&signal(f,k));
+ }
+ $('flags').innerHTML=table('信号',flags,39);details();
+}
+function details(){
+ const f=frames[pos],last=frames[pos-1]||{};
+ const keys=tab===0?Array.from({length:32},(_,i)=>'x'+i):tab===1?Array.from({length:256},(_,i)=>'RAM byte '+i):tab===2?Object.keys(f):diff(f);
+ let rows='';
+ for(const k of keys){
+  const mem=k.startsWith('RAM byte ');
+  const get=(obj,i)=>val(obj,k,i)??(mem?'0':undefined);
+  const change=pos>0&&[0,1].some(i=>get(f,i)!==get(last,i));
+  if($('changed').checked&&!change)continue;
+  rows+=row(mem?hex(Number(k.slice(9)).toString(16),2):k,...[0,1].map(i=>hex(get(f,i),mem?2:tab===0?bits/4:0)),Array.isArray(f[k]),change);
+ }
+ $('details').innerHTML=rows?table(['寄存器','字节地址','字段','差异字段'][tab],rows):'<p style="text-align:center">本拍没有符合条件的字段</p>';
+}
+function manual(i){stop();move(i)}
+$('prev').onclick=()=>manual(pos-1);$('next').onclick=()=>manual(pos+1);
+$('seek').oninput=e=>manual(+e.target.value-1);$('num').onchange=e=>manual(+e.target.value-1);
+$('jump').onclick=()=>{manual(first);document.querySelectorAll('nav button')[3].click()};
+$('play').onclick=()=>{if(timer)return stop();if(pos===frames.length-1)move(0);$('play').textContent='暂停';timer=setInterval(()=>move(pos+1),1000/+$('speed').value)};
+$('speed').onchange=()=>{if(timer){stop();$('play').click()}};
+$('changed').onchange=details;
+document.querySelectorAll('nav button').forEach((btn,i)=>btn.onclick=()=>{
+ document.querySelector('nav .on').classList.remove('on');btn.classList.add('on');tab=i;$('changed').checked=false;$('details').scrollTop=0;details();
+});
+document.addEventListener('keydown',e=>{
+ if(/INPUT|SELECT/.test(e.target.tagName)||e.ctrlKey||e.altKey||e.metaKey)return;
+ if(['ArrowLeft','ArrowRight',' '].includes(e.key)){e.preventDefault();if(e.key===' ')$('play').click();else manual(pos+(e.key==='ArrowLeft'?-1:1))}
+});
+for(const w of Object.keys(logs))$('width').add(new Option('RV'+w,w));
+$('width').value=logs[64]?'64':'32';$('width').onchange=loadWidth;$('test').onchange=loadTest;loadWidth();
+</script></html>

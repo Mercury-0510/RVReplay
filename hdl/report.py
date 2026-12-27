@@ -36,6 +36,8 @@ b,i{display:inline-block;background:#057b75;height:16px;margin:1px}
 span{display:inline-block;width:100px}td,th{padding:5px 9px;text-align:left}
 tr:nth-child(even){background:#eef5f6}</style>
 <h1>RVReplay · RV{width}IMA 硬件验证</h1><h2>访存等待与程序总周期</h2>"""]
+if (out / "compare.html").exists():
+    html[0] = html[0].replace("<h2>", '<p><a href="compare.html">打开 C 核与 RTL 逐拍比对</a></p><h2>', 1)
 for w, cycles in sorted(sweep):
     html.append(f"<div><span>等待 {w} 拍</span><b style='width:{cycles*10}px'></b> {cycles} 拍</div>")
 html.append("<h2>七指令程序逐拍信号</h2><p>每次访存等待 2 拍。每格一拍，悬停显示周期。</p>")
